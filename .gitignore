@@ -1,0 +1,33 @@
+# Go
+/bin/
+/studiox
+/dist/
+*.test
+*.exe
+coverage.out
+
+# MyGo and platform build output
+.build/
+build/
+DerivedData/
+*.app/
+*.dmg
+*.msi
+*.zip
+
+# Local configuration and diagnostics
+.env
+.env.*
+*.local.json
+logs/
+diagnostics/
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Legacy independent worktrees retained during migration
+/StudioX-for-Windows/
+/StudioX-for-macOS/

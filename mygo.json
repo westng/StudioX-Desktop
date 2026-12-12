@@ -1,0 +1,17 @@
+{
+  "name": "Studio X",
+  "slug": "studio-x",
+  "identifier": "com.westng.StudioX-Desktop",
+  "version": "0.1.0",
+  "main": "./cmd/studiox",
+  "macos": {
+    "infoPlist": {
+      "CFBundleName": "Studio X",
+      "CFBundleDisplayName": "Studio X",
+      "CFBundleDevelopmentRegion": "zh-Hans",
+      "CFBundleLocalizations": [
+        "zh-Hans"
+      ]
+    }
+  }
+}
