@@ -28,6 +28,9 @@ func authorizedTestFile(t *testing.T) (domain.AuthorizedFile, *catalog.Store) {
 func TestTicketLeaseProviderMapsCloudTicketToAuthorizedLease(t *testing.T) {
 	file, store := authorizedTestFile(t)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if respondOfficeProbeDisabled(w, r) {
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/admin/video-collab/network/media-ticket" {
 			t.Errorf("unexpected ticket request")
 		}
@@ -85,6 +88,9 @@ func TestTicketLeaseProviderMapsExpiryAndAuthorizationDenial(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			file, store := authorizedTestFile(t)
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if respondOfficeProbeDisabled(w, r) {
+					return
+				}
 				status := testCase.statusCode
 				if status == 0 {
 					status = http.StatusOK

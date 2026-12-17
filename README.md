@@ -34,7 +34,7 @@ go vet ./...
 
 本地工具链为 Go `1.27.3`。CI 已配置 macOS 与 Windows 测试和静态检查。交叉构建只能证明目标平台源码可编译，不能替代平台运行和剪辑软件实测。
 
-配置项 `STUDIOX_CLOUD_BASE_URL` 用于桌面程序装配 Cloud 客户端，`STUDIOX_MOUNT_POINT` 可覆盖平台挂载点。Cloud 地址接受 HTTPS，或仅用于本地开发的 HTTP loopback 地址。应用启动时尝试恢复凭据，登录或恢复后完整刷新授权目录并挂载只读文件系统。退出和目录刷新会先撤销旧 generation，再安全卸载活动挂载。
+配置项 `STUDIOX_CLOUD_BASE_URL` 用于桌面程序装配 Cloud 客户端，未设置时使用 `APP_URL`。`STUDIOX_MOUNT_POINT` 可覆盖平台挂载点。Cloud 地址接受 HTTPS，或仅用于本地开发的 HTTP loopback 地址。应用启动时尝试恢复凭据，登录或恢复后完整刷新授权目录并挂载只读文件系统。退出和目录刷新会先撤销旧 generation，再安全卸载活动挂载。
 
 ## 远端
 

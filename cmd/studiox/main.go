@@ -39,6 +39,9 @@ func main() {
 func newService() (ui.Service, error) {
 	baseURL := os.Getenv("STUDIOX_CLOUD_BASE_URL")
 	if baseURL == "" {
+		baseURL = os.Getenv("APP_URL")
+	}
+	if baseURL == "" {
 		return nil, nil
 	}
 

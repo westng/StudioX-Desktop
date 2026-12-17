@@ -3,6 +3,8 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,12 +25,17 @@ const (
 // Client is a small, transport-only Cloud API client. Domain and UI packages
 // depend on its interfaces and models, never on HTTP details.
 type Client struct {
-	baseURL    *url.URL
-	httpClient *http.Client
-	tokens     TokenSource
-	now        func() time.Time
-	refreshMu  sync.Mutex
-	store      CredentialsStore
+	baseURL      *url.URL
+	httpClient   *http.Client
+	tokens       TokenSource
+	now          func() time.Time
+	refreshMu    sync.Mutex
+	store        CredentialsStore
+	networkMu    sync.Mutex
+	probeMu      sync.Mutex
+	networkCtx   string
+	networkToken string
+	networkUntil time.Time
 }
 
 func NewClient(baseURL string, httpClient *http.Client, tokens TokenSource) (*Client, error) {
@@ -39,7 +46,11 @@ func NewClient(baseURL string, httpClient *http.Client, tokens TokenSource) (*Cl
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
-	return &Client{baseURL: parsed, httpClient: httpClient, tokens: tokens, now: time.Now}, nil
+	var contextBytes [16]byte
+	if _, err := rand.Read(contextBytes[:]); err != nil {
+		return nil, &Error{Code: ErrorInvalidConfig, Message: "network context could not be initialized", Cause: err}
+	}
+	return &Client{baseURL: parsed, httpClient: httpClient, tokens: tokens, now: time.Now, networkCtx: hex.EncodeToString(contextBytes[:])}, nil
 }
 
 func validCloudBaseURL(parsed *url.URL) bool {
@@ -200,6 +211,115 @@ func (c *Client) IssueMediaTicket(ctx context.Context, request TicketRequest) (M
 	return c.issueMediaTicket(ctx, request, "preview")
 }
 
+type officeNetworkCandidate struct {
+	URL    string `json:"url"`
+	NodeID string `json:"node_id"`
+	Ticket string `json:"ticket"`
+}
+
+type officeNetworkRound struct {
+	ProbeRequired *bool                    `json:"probe_required"`
+	Challenge     string                   `json:"challenge"`
+	Candidates    []officeNetworkCandidate `json:"candidates"`
+}
+
+func (c *Client) detectOfficeNetwork(ctx context.Context) error {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+
+	token := c.accessToken()
+	now := c.now()
+	c.networkMu.Lock()
+	if c.networkToken == token && token != "" && now.Before(c.networkUntil) {
+		c.networkMu.Unlock()
+		return nil
+	}
+	c.networkMu.Unlock()
+
+	var round officeNetworkRound
+	if err := c.doJSON(ctx, http.MethodPost, "admin/video-collab/network/probe", map[string]bool{"reset": true}, true, &round); err != nil {
+		return err
+	}
+	if round.ProbeRequired != nil && !*round.ProbeRequired {
+		c.cacheOfficeNetworkProbe(token, now)
+		return nil
+	}
+	if round.Challenge == "" || round.Candidates == nil {
+		return invalidResponse("office network probe response is incomplete", nil)
+	}
+
+	proofs := make([]map[string]any, 0, 1)
+	for _, candidate := range round.Candidates {
+		proof, err := c.probeOfficeNode(ctx, candidate)
+		if err == nil {
+			proofs = append(proofs, proof)
+		}
+	}
+	outcome := "unreachable"
+	var proof map[string]any
+	if len(proofs) == 1 {
+		outcome = "reachable"
+		proof = proofs[0]
+	} else if len(proofs) > 1 || len(round.Candidates) == 0 {
+		outcome = "unknown"
+	}
+	var result struct {
+		Accepted bool `json:"accepted"`
+	}
+	payload := map[string]any{"challenge": round.Challenge, "outcome": outcome}
+	if proof != nil {
+		payload["proof"] = proof
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "admin/video-collab/network/probe/result", payload, true, &result); err != nil {
+		return err
+	}
+	if !result.Accepted {
+		return &Error{Code: ErrorConflict, Message: "office network probe was not accepted", Retryable: true}
+	}
+	c.cacheOfficeNetworkProbe(token, now)
+	return nil
+}
+
+func (c *Client) probeOfficeNode(ctx context.Context, candidate officeNetworkCandidate) (map[string]any, error) {
+	target, err := url.Parse(strings.TrimSpace(candidate.URL))
+	if err != nil || target.Scheme != "https" || target.Port() != "9443" || target.Path != "/office-network/proof" || target.RawQuery != "" || target.Fragment != "" || target.User != nil || candidate.NodeID == "" || candidate.Ticket == "" {
+		return nil, invalidResponse("office network candidate is invalid", nil)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+candidate.Ticket)
+	probeClient := *c.httpClient
+	probeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := probeClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, &Error{Code: ErrorTransport, Status: response.StatusCode, Message: "office network node did not accept its probe ticket", Retryable: true}
+	}
+	var receipt struct {
+		SchemaVersion string         `json:"schema_version"`
+		Proof         map[string]any `json:"proof"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&receipt); err != nil || receipt.SchemaVersion != "mediahub.office-network-proof.v1" {
+		return nil, invalidResponse("office network proof response is invalid", err)
+	}
+	if receipt.Proof["schema_version"] != "mediahub.request-signature.v1" || receipt.Proof["node_id"] != candidate.NodeID {
+		return nil, invalidResponse("office network proof identity is invalid", nil)
+	}
+	return receipt.Proof, nil
+}
+
+func (c *Client) cacheOfficeNetworkProbe(token string, now time.Time) {
+	c.networkMu.Lock()
+	c.networkToken = token
+	c.networkUntil = now.Add(60 * time.Second)
+	c.networkMu.Unlock()
+}
+
 // FetchMaterialPoster returns a bounded, in-memory image for an authorized
 // material. Images use the preview purpose and videos use their poster.
 func (c *Client) FetchMaterialPoster(ctx context.Context, request TicketRequest, purpose string) ([]byte, error) {
@@ -251,6 +371,9 @@ func (c *Client) FetchMaterialPoster(ctx context.Context, request TicketRequest,
 }
 
 func (c *Client) issueMediaTicket(ctx context.Context, request TicketRequest, purpose string) (MediaTicket, error) {
+	if err := c.detectOfficeNetwork(ctx); err != nil {
+		return MediaTicket{}, err
+	}
 	if err := validateTicketRequest(request); err != nil {
 		return MediaTicket{}, err
 	}
@@ -381,6 +504,12 @@ func (c *Client) sendJSONOnce(ctx context.Context, endpoint *url.URL, method str
 	}
 	if accessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+accessToken)
+		if strings.HasPrefix(endpoint.Path, "/admin/") {
+			c.networkMu.Lock()
+			networkContext := c.networkCtx
+			c.networkMu.Unlock()
+			req.Header.Set("X-StudioX-Network-Context", networkContext)
+		}
 	}
 	response, err := c.httpClient.Do(req)
 	if err != nil {
@@ -465,6 +594,14 @@ func (c *Client) clearSession() {
 	}
 	if c.store != nil {
 		_ = c.store.Clear(context.Background())
+	}
+	var contextBytes [16]byte
+	if _, err := rand.Read(contextBytes[:]); err == nil {
+		c.networkMu.Lock()
+		c.networkCtx = hex.EncodeToString(contextBytes[:])
+		c.networkToken = ""
+		c.networkUntil = time.Time{}
+		c.networkMu.Unlock()
 	}
 }
 

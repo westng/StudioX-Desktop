@@ -297,6 +297,9 @@ func TestRefreshMountsCompleteCatalogAndBindsEachRead(t *testing.T) {
 func TestLoadMaterialPosterUsesCurrentAuthorizedIdentity(t *testing.T) {
 	ticketRequests := 0
 	transport := fixtureTransport{handler: func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/admin/video-collab/network/probe" {
+			return serviceFixtureResponse("{\"code\":200,\"data\":{\"probe_required\":false}}"), nil
+		}
 		if request.URL.Path == "/admin/video-collab/network/media-ticket" {
 			if request.Header.Get("Authorization") != "Bearer fixture-access" {
 				t.Error("poster ticket did not use the active Cloud session")

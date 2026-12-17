@@ -211,6 +211,9 @@ func TestListAllMaterialsRejectsTotalChangingDuringPagination(t *testing.T) {
 
 func TestMediaTicketUsesCurrentEndpointAndRequestContract(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if respondOfficeProbeDisabled(w, r) {
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/admin/video-collab/network/media-ticket" {
 			t.Errorf("unexpected ticket endpoint")
 		}
@@ -242,6 +245,9 @@ func TestMediaTicketUsesCurrentEndpointAndRequestContract(t *testing.T) {
 func TestFetchMaterialPosterUsesPurposeAndDoesNotForwardCloudCredentials(t *testing.T) {
 	var requests int
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if respondOfficeProbeDisabled(w, r) {
+			return
+		}
 		if r.URL.Path == "/admin/video-collab/network/media-ticket" {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -292,6 +298,9 @@ func TestMediaTicketRejectsUnsafeAndUnavailableResponses(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if respondOfficeProbeDisabled(w, r) {
+					return
+				}
 				writeJSON(w, `{"code":200,"data":`+testCase.data+`}`)
 			}))
 			defer server.Close()
@@ -307,6 +316,14 @@ func TestMediaTicketRejectsUnsafeAndUnavailableResponses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func respondOfficeProbeDisabled(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path != "/admin/video-collab/network/probe" {
+		return false
+	}
+	writeJSON(w, "{\"code\":200,\"data\":{\"probe_required\":false}}")
+	return true
 }
 
 func TestCloudErrorDoesNotIncludeServerMessage(t *testing.T) {
