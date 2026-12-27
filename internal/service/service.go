@@ -33,10 +33,11 @@ import (
 var (
 	ErrUnavailable = errors.New("desktop service capability is unavailable")
 	ErrInvalid     = errors.New("desktop service configuration is invalid")
-	ErrMount       = errors.New("authorized media mount operation failed")
+	ErrMount       = ui.ErrMountFailed
 )
 
 const unmountTimeout = 15 * time.Second
+const handleDrainTimeout = 4 * time.Second
 const defaultMediaBlockSize int64 = 4 << 20
 const maxConcurrentPosterFetches = 6
 
@@ -47,19 +48,22 @@ type cacheInspector interface {
 
 // Service adapts the shared application core to the UI contract.
 type Service struct {
-	auth         *cloud.AuthService
-	client       *cloud.Client
-	synchronizer *syncer.Synchronizer
-	catalog      *catalog.Store
-	recorder     *diagnostics.Recorder
-	fileSystem   ports.ReadOnlyFileSystem
-	reader       *media.Reader
-	mountPoint   string
-	mounted      ports.Mount
-	cacheCloser  io.Closer
-	openVideoURL func(string) (*mygoui.VideoPlayer, error)
-	posterSem    chan struct{}
-	mountMu      sync.Mutex
+	auth              *cloud.AuthService
+	client            *cloud.Client
+	synchronizer      *syncer.Synchronizer
+	catalog           *catalog.Store
+	recorder          *diagnostics.Recorder
+	fileSystem        ports.ReadOnlyFileSystem
+	reader            *media.Reader
+	mountPoint        string
+	mounted           ports.Mount
+	mountedGeneration uint64
+	draining          <-chan struct{}
+	cacheCloser       io.Closer
+	openVideoURL      func(string) (*mygoui.VideoPlayer, error)
+	posterSem         chan struct{}
+	mountMu           sync.Mutex
+	shutdown          bool
 }
 
 var _ ui.Service = (*Service)(nil)
@@ -213,18 +217,40 @@ func (s *Service) RefreshAuthorizedCatalog(ctx context.Context) (int, error) {
 	s.mountMu.Lock()
 	defer s.mountMu.Unlock()
 
-	snapshot, err := s.synchronizer.Sync(ctx)
+	if s.shutdown {
+		return 0, ErrUnavailable
+	}
+	snapshot, err := s.synchronizer.SyncForMount(ctx, func(generation uint64) bool {
+		if s.mounted == nil || generation != s.mountedGeneration {
+			return false
+		}
+		// Decide at publication time, including files opened during pagination.
+		activity := s.mounted.Activity()
+		if activity.BeginDrain() == nil {
+			return false
+		}
+		activity.Resume()
+		return true
+	})
 	if err != nil {
+		s.client.CloseVideoPreviews()
 		s.recorder.Count("catalog.sync.failure")
 		if closeErr := s.closeMount(context.Background()); closeErr != nil {
 			s.recorder.Count("mount.close.failure")
-			return 0, errors.Join(err, ErrMount)
+			return 0, errors.Join(err, closeErr)
 		}
 		return 0, err
 	}
+	// Tickets are indexed by material ID. A new listing can replace the
+	// version under that ID even when the workspace cannot be mounted.
+	if snapshot.Generation == s.mountedGeneration {
+		s.recorder.Count("catalog.sync.success")
+		return len(snapshot.Files), nil
+	}
+	s.client.CloseVideoPreviews()
 	if err := s.closeMount(context.Background()); err != nil {
 		s.recorder.Count("mount.close.failure")
-		return 0, ErrMount
+		return len(snapshot.Files), err
 	}
 	files := make([]ports.File, 0, len(snapshot.Files))
 	for index := range snapshot.Files {
@@ -238,6 +264,18 @@ func (s *Service) RefreshAuthorizedCatalog(ctx context.Context) (int, error) {
 		})
 	}
 	mounted, err := s.fileSystem.Mount(ctx, s.mountPoint, files)
+	// A platform without a mount adapter created no volume to revoke. Keep
+	// the complete Cloud listing for in-app previews. Drag still needs a mount.
+	if mounted == nil && errors.Is(err, ports.ErrDriveOccupied) {
+		s.recorder.Count("catalog.sync.success")
+		s.recorder.Count("mount.conflict")
+		return len(snapshot.Files), ui.ErrDriveOccupied
+	}
+	if mounted == nil && errors.Is(err, ports.ErrUnavailable) {
+		s.recorder.Count("catalog.sync.success")
+		s.recorder.Count("mount.unavailable")
+		return len(snapshot.Files), ui.ErrMountUnavailable
+	}
 	if err != nil || mounted == nil {
 		s.synchronizer.Revoke()
 		if mounted != nil {
@@ -250,6 +288,8 @@ func (s *Service) RefreshAuthorizedCatalog(ctx context.Context) (int, error) {
 		return 0, ErrMount
 	}
 	s.mounted = mounted
+	s.mounted.Activity().Resume()
+	s.mountedGeneration = snapshot.Generation
 	s.recorder.Count("catalog.sync.success")
 	s.recorder.Count("mount.success")
 	return len(snapshot.Files), nil
@@ -260,10 +300,23 @@ func (s *Service) RefreshAuthorizedCatalog(ctx context.Context) (int, error) {
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.mountMu.Lock()
 	defer s.mountMu.Unlock()
+	if s.mounted != nil && s.mountedGeneration != 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		wait, cancel := context.WithTimeout(ctx, handleDrainTimeout)
+		drained := s.mounted.Activity().Drain(wait)
+		cancel()
+		if !drained {
+			s.mounted.Activity().Resume()
+			return ui.ErrMountBusy
+		}
+	}
+	s.client.CloseVideoPreviews()
 	s.synchronizer.Revoke()
 	if err := s.closeMount(ctx); err != nil {
 		s.recorder.Count("mount.close.failure")
-		return ErrMount
+		return err
 	}
 	if s.cacheCloser != nil {
 		if err := s.cacheCloser.Close(); err != nil {
@@ -271,16 +324,28 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 		s.cacheCloser = nil
 	}
+	s.shutdown = true
 	return nil
 }
 
 func (s *Service) closeMount(ctx context.Context) error {
+	s.mountedGeneration = 0
 	if s.mounted == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The previous generation has already been revoked. Leave this volume
+	// closed to new opens while the editor releases its stale handles.
+	if idle := s.mounted.Activity().BeginDrain(); idle != nil {
+		if s.draining != idle {
+			s.draining = idle
+			go s.unmountWhenIdle(idle)
+		}
+		return ui.ErrMountBusy
+	}
+	s.draining = nil
 	closeContext, cancel := context.WithTimeout(ctx, unmountTimeout)
 	defer cancel()
 	if err := s.mounted.Close(closeContext); err != nil {
@@ -288,6 +353,20 @@ func (s *Service) closeMount(ctx context.Context) error {
 	}
 	s.mounted = nil
 	return nil
+}
+
+// The channel identifies this drain, even if a refresh or explicit quit
+// removes the volume before the last handle's notification is processed.
+func (s *Service) unmountWhenIdle(idle <-chan struct{}) {
+	<-idle
+	s.mountMu.Lock()
+	defer s.mountMu.Unlock()
+	if s.draining != idle || s.mountedGeneration != 0 {
+		return
+	}
+	if err := s.closeMount(context.Background()); err != nil {
+		s.recorder.Count("mount.close.failure")
+	}
 }
 
 func (s *Service) SearchMaterials(ctx context.Context, query ui.MaterialQuery) (ui.MaterialResult, error) {
@@ -317,6 +396,7 @@ func (s *Service) SearchMaterials(ctx context.Context, query ui.MaterialQuery) (
 	filter := strings.TrimSpace(query.Filter)
 	for _, material := range page.Items {
 		item := ui.Material{
+			LoadPoster:       s.cardPoster(material.ID, material.PosterURL, material.RelativePath),
 			ID:               material.ID,
 			Name:             material.Name,
 			Category:         strings.Join(material.Tags, " / "),
@@ -373,7 +453,23 @@ func matchesMaterialFilter(source cloud.Material, material ui.Material, filter s
 	}
 }
 
+// Bind the public thumbnail to this list entry without exposing media URLs to the UI.
+func (s *Service) cardPoster(id, posterURL, relativePath string) func(context.Context) ([]byte, error) {
+	purpose := "poster"
+	switch strings.ToLower(path.Ext(relativePath)) {
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic":
+		purpose = "preview"
+	}
+	return func(ctx context.Context) ([]byte, error) {
+		return s.loadMaterialPoster(ctx, id, posterURL, purpose)
+	}
+}
+
 func (s *Service) LoadMaterialPoster(ctx context.Context, materialID string) ([]byte, error) {
+	return s.loadMaterialPoster(ctx, materialID, "", "")
+}
+
+func (s *Service) loadMaterialPoster(ctx context.Context, materialID, posterURL, purpose string) ([]byte, error) {
 	materialID = strings.TrimSpace(materialID)
 	if materialID == "" {
 		return nil, ErrInvalid
@@ -387,58 +483,55 @@ func (s *Service) LoadMaterialPoster(ctx context.Context, materialID string) ([]
 		}
 	}
 
-	snapshot := s.catalog.Current()
-	if !snapshot.IsReady() {
-		data, err := s.client.FetchPreviewImage(ctx, materialID, "poster")
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
+	file, err := s.previewFile(materialID)
+	if err != nil {
+		return nil, err
+	}
+	if purpose == "" && file != nil {
+		switch strings.ToLower(path.Ext(file.RelativePath)) {
+		case ".jpg", ".jpeg", ".png", ".gif", ".webp":
+			purpose = "preview"
+		case ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm":
+			purpose = "poster"
+		default:
+			return nil, ErrUnavailable
+		}
+	}
+	var data []byte
+	if posterURL != "" && purpose == "poster" && s.auth.CurrentCredentials().AccessToken != "" {
+		data, err = s.client.FetchPublicPoster(ctx, posterURL)
+	}
+	if len(data) == 0 && ctx.Err() == nil {
+		if file != nil {
+			request := cloud.TicketRequest{
+				SubjectID: file.SubjectID, MaterialID: materialID, VersionID: file.VersionID,
+				SizeBytes: file.SizeBytes, ContentDigest: file.ContentDigest,
+				ReadBinding: file.ReadBinding.ValueForExchange(),
 			}
+			data, err = s.client.FetchMaterialPoster(ctx, request, purpose)
+		} else {
+			// Only older callers without a known media type need image discovery.
+			unknownType := purpose == ""
+			if unknownType {
+				purpose = "poster"
+			}
+			data, err = s.client.FetchPreviewImage(ctx, materialID, purpose)
 			var cloudErr *cloud.Error
-			if !(errors.As(err, &cloudErr) && cloudErr.Code == cloud.ErrorUnauthorized) {
-				if fallbackData, fallbackErr := s.client.FetchPreviewImage(ctx, materialID, "preview"); fallbackErr == nil {
-					s.recorder.Count("materials.poster.success")
-					return fallbackData, nil
-				}
+			denied := errors.As(err, &cloudErr) && (cloudErr.Code == cloud.ErrorUnauthorized || cloudErr.Code == cloud.ErrorForbidden)
+			if unknownType && err != nil && ctx.Err() == nil && !denied {
+				data, err = s.client.FetchPreviewImage(ctx, materialID, "preview")
 			}
-			s.recorder.Count("materials.poster.failure")
-			return nil, err
-		}
-		s.recorder.Count("materials.poster.success")
-		return data, nil
-	}
-	var authorizedFile domain.AuthorizedFile
-	for _, file := range snapshot.Files {
-		if file.MaterialID == materialID {
-			authorizedFile = file
-			break
 		}
 	}
-	if authorizedFile.MaterialID == "" || s.catalog.Authorize(authorizedFile) != nil {
-		return nil, domain.ErrCatalogAuthorization
+	if ctx.Err() != nil {
+		clear(data)
+		return nil, ctx.Err()
 	}
-
-	var purpose string
-	switch strings.ToLower(path.Ext(authorizedFile.RelativePath)) {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp":
-		purpose = "preview"
-	case ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm":
-		purpose = "poster"
-	default:
-		return nil, ErrUnavailable
-	}
-
-	request := cloud.TicketRequest{
-		SubjectID: authorizedFile.SubjectID, MaterialID: authorizedFile.MaterialID,
-		VersionID: authorizedFile.VersionID, SizeBytes: authorizedFile.SizeBytes,
-		ContentDigest: authorizedFile.ContentDigest, ReadBinding: authorizedFile.ReadBinding.ValueForExchange(),
-	}
-	data, err := s.client.FetchMaterialPoster(ctx, request, purpose)
 	if err != nil {
 		s.recorder.Count("materials.poster.failure")
 		return nil, err
 	}
-	if err := s.catalog.Authorize(authorizedFile); err != nil {
+	if file != nil && s.catalog.Authorize(*file) != nil {
 		clear(data)
 		return nil, domain.ErrCatalogAuthorization
 	}
@@ -446,24 +539,40 @@ func (s *Service) LoadMaterialPoster(ctx context.Context, materialID string) ([]
 	return data, nil
 }
 
+func (s *Service) previewFile(id string) (*domain.AuthorizedFile, error) {
+	snapshot := s.catalog.Current()
+	if !snapshot.IsReady() {
+		return nil, nil
+	}
+	for _, file := range snapshot.Files {
+		if file.MaterialID == id {
+			return &file, s.catalog.Authorize(file)
+		}
+	}
+	return nil, domain.ErrCatalogAuthorization
+}
+
 func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind string) (ui.MaterialPreview, error) {
+	return s.loadPreview(ctx, materialID, kind, false)
+}
+
+func (s *Service) LoadCompatibleVideo(ctx context.Context, materialID string) (ui.MaterialPreview, error) {
+	return s.loadPreview(ctx, materialID, "video", true)
+}
+
+func (s *Service) ResetNetwork() { s.client.ResetNetwork() }
+
+func (s *Service) InvalidateVideoPreview(id string) { s.client.InvalidateVideoPreview(id) }
+
+func (s *Service) loadPreview(ctx context.Context, materialID, kind string, source bool) (ui.MaterialPreview, error) {
 	materialID = strings.TrimSpace(materialID)
 	if materialID == "" {
 		return ui.MaterialPreview{}, ErrInvalid
 	}
-	if snapshot := s.catalog.Current(); snapshot.IsReady() {
-		var authorizedFile domain.AuthorizedFile
-		for _, file := range snapshot.Files {
-			if file.MaterialID == materialID {
-				authorizedFile = file
-				break
-			}
-		}
-		if authorizedFile.MaterialID == "" || s.catalog.Authorize(authorizedFile) != nil {
-			return ui.MaterialPreview{}, domain.ErrCatalogAuthorization
-		}
+	file, err := s.previewFile(materialID)
+	if err != nil {
+		return ui.MaterialPreview{}, err
 	}
-
 	switch kind {
 	case "image":
 		data, err := s.client.FetchPreviewImage(ctx, materialID, "preview")
@@ -474,7 +583,7 @@ func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind stri
 		s.recorder.Count("materials.preview.success")
 		return ui.MaterialPreview{Kind: "image", ImageBytes: data}, nil
 	case "video":
-		ticket, err := s.client.IssuePreviewTicket(ctx, materialID, "preview")
+		ticket, err := s.client.VideoPreviewTicket(ctx, materialID, source)
 		if err != nil {
 			s.recorder.Count("materials.preview.failure")
 			return ui.MaterialPreview{}, err
@@ -483,12 +592,21 @@ func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind stri
 			s.recorder.Count("materials.preview.failure")
 			return ui.MaterialPreview{}, &cloud.Error{Code: cloud.ErrorInvalidResponse, Message: "material preview URL is invalid"}
 		}
+		if file != nil && s.catalog.Authorize(*file) != nil {
+			return ui.MaterialPreview{}, domain.ErrCatalogAuthorization
+		}
 		opener := s.openVideoURL
 		if opener == nil {
 			opener = mygovideo.OpenURL
 		}
-		player, err := opener(ticket.ReadURI.String())
+		stream, stop, err := s.client.VideoStream(ctx, ticket)
 		if err != nil {
+			s.recorder.Count("materials.preview.failure")
+			return ui.MaterialPreview{}, err
+		}
+		player, err := ui.OpenPreviewPlayer(ctx, func() (*mygoui.VideoPlayer, error) { return opener(stream) })
+		if err != nil {
+			stop()
 			if errors.Is(err, mygovideo.ErrUnsupported) {
 				posterData, posterErr := s.client.FetchPreviewImage(ctx, materialID, "poster")
 				if posterErr == nil && len(posterData) > 0 {
@@ -508,7 +626,7 @@ func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind stri
 				}, nil
 			}
 			s.recorder.Count("materials.preview.failure")
-			return ui.MaterialPreview{}, &cloud.Error{Code: cloud.ErrorPreviewUnavailable, Message: "video preview player could not open stream"}
+			return ui.MaterialPreview{}, ui.ErrVideoPlayback
 		}
 		s.recorder.Count("materials.preview.success")
 		return ui.MaterialPreview{
@@ -533,7 +651,7 @@ func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind stri
 		if opener == nil {
 			opener = mygovideo.OpenURL
 		}
-		player, err := opener(ticket.ReadURI.String())
+		player, err := ui.OpenPreviewPlayer(ctx, func() (*mygoui.VideoPlayer, error) { return opener(ticket.ReadURI.String()) })
 		if err != nil {
 			s.recorder.Count("materials.preview.failure")
 			return ui.MaterialPreview{}, &cloud.Error{Code: cloud.ErrorPreviewUnavailable, Message: "audio preview player could not open stream"}
@@ -549,8 +667,24 @@ func (s *Service) LoadMaterialPreview(ctx context.Context, materialID, kind stri
 	}
 }
 
+func (s *Service) CreateCollection(ctx context.Context, name string, ids []string) (ui.Collection, error) {
+	collection, err := s.client.CreateCollection(ctx, name, ids)
+	if err != nil {
+		return ui.Collection{}, err
+	}
+	return ui.Collection{ID: collection.ID, Name: collection.Name, ItemCount: collection.ItemCount}, nil
+}
+
 func (s *Service) ListCollections(ctx context.Context) ([]ui.Collection, error) {
-	collections, err := s.client.ListOwnCollections(ctx)
+	return s.listCollections(ctx, s.client.ListOwnCollections)
+}
+
+func (s *Service) ListSharedCollections(ctx context.Context) ([]ui.Collection, error) {
+	return s.listCollections(ctx, s.client.ListSharedCollections)
+}
+
+func (s *Service) listCollections(ctx context.Context, load func(context.Context) ([]cloud.Collection, error)) ([]ui.Collection, error) {
+	collections, err := load(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -569,6 +703,23 @@ func (s *Service) ListCollections(ctx context.Context) ([]ui.Collection, error) 
 	return items, nil
 }
 
+func collectionUsers(users []cloud.CollectionUser) []ui.CollectionUser {
+	out := make([]ui.CollectionUser, 0, len(users))
+	for _, user := range users {
+		out = append(out, ui.CollectionUser(user))
+	}
+	return out
+}
+
+func (s *Service) CollectionShareableUsers(ctx context.Context, keyword string) ([]ui.CollectionUser, error) {
+	users, err := s.client.CollectionShareableUsers(ctx, keyword)
+	return collectionUsers(users), err
+}
+
+func (s *Service) ShareCollection(ctx context.Context, id string, original, selected []int64) error {
+	return s.client.ShareCollection(ctx, id, original, selected)
+}
+
 func (s *Service) LoadCollectionDetail(ctx context.Context, collectionID string) (ui.CollectionDetail, error) {
 	detail, err := s.client.GetCollectionDetail(ctx, collectionID)
 	if err != nil {
@@ -578,6 +729,7 @@ func (s *Service) LoadCollectionDetail(ctx context.Context, collectionID string)
 	items := make([]ui.CollectionItem, 0, len(detail.Items))
 	for _, item := range detail.Items {
 		items = append(items, ui.CollectionItem{
+			LoadPoster:       s.cardPoster(item.ResourceID, item.PosterURL, item.RelativePath),
 			ID:               item.ID,
 			ResourceID:       item.ResourceID,
 			Name:             item.Name,
@@ -595,6 +747,8 @@ func (s *Service) LoadCollectionDetail(ctx context.Context, collectionID string)
 	}
 	s.recorder.Count("collections.detail.success")
 	return ui.CollectionDetail{
+		CanShare:    detail.CanShare,
+		SharedUsers: collectionUsers(detail.SharedUsers),
 		Collection: ui.Collection{
 			ID:          detail.Collection.ID,
 			Name:        detail.Collection.Name,
@@ -676,7 +830,7 @@ func (s *Service) CreateVideoUploadDirectory(ctx context.Context, parentID int64
 
 // UploadVideoBatch uploads finished MP4 files through Cloud + MediaHub Upload V3.
 func (s *Service) UploadVideoBatch(ctx context.Context, req ui.VideoUploadBatchRequest, onProgress func(ui.VideoUploadProgress)) error {
-	if req.ParentID >= 0 || len(req.Items) == 0 {
+	if len(req.Items) == 0 {
 		return ErrInvalid
 	}
 	emit := func(p ui.VideoUploadProgress) {
@@ -685,34 +839,54 @@ func (s *Service) UploadVideoBatch(ctx context.Context, req ui.VideoUploadBatchR
 		}
 	}
 
-	route, err := s.client.GetUploadRoute(ctx)
-	if err != nil {
-		s.recorder.Count("video.upload.batch.failure")
-		return err
+	// Registration retries are read-only. They need neither an upload route
+	// nor a fresh reservation, even when the original file has moved.
+	var newCount int
+	seen := make(map[string]bool, len(req.Items))
+	for _, item := range req.Items {
+		if item.QueueID == "" || seen[item.QueueID] {
+			return ErrInvalid
+		}
+		seen[item.QueueID] = true
+		if item.RegistrationID == "" {
+			newCount++
+		}
 	}
-	batchID, err := s.client.CreateUploadBatch(ctx, "videos", len(req.Items))
-	if err != nil {
-		s.recorder.Count("video.upload.batch.failure")
-		return err
+	var route cloud.UploadRoute
+	var batchID string
+	var setupErr error
+	if newCount > 0 {
+		if req.ParentID >= 0 {
+			return ErrInvalid
+		}
+		route, setupErr = s.client.GetUploadRoute(ctx)
+		if setupErr == nil {
+			batchID, setupErr = s.client.CreateUploadBatch(ctx, "videos", newCount)
+		}
 	}
-
+	var itemNo int
 	var firstErr error
 	var succeeded int
-	for idx, item := range req.Items {
-		if err := ctx.Err(); err != nil {
-			emit(ui.VideoUploadProgress{
-				QueueID: item.QueueID,
-				Stage:   "aborted",
-				Error:   "已取消上传",
-			})
-			if firstErr == nil {
-				firstErr = err
+	for _, item := range req.Items {
+		itemErr := ctx.Err()
+		if item.RegistrationID != "" {
+			itemErr = s.confirmVideoRegistration(ctx, item, emit)
+		} else if itemErr == nil {
+			itemNo++
+			itemErr = setupErr
+			if itemErr == nil {
+				itemErr = s.uploadSingleVideoItem(ctx, route, batchID, itemNo, req.ParentID, item, emit)
 			}
-			continue
 		}
-		itemErr := s.uploadSingleVideoItem(ctx, route, batchID, idx+1, req.ParentID, item, emit)
 		if itemErr != nil {
 			s.recorder.Count("video.upload.file.failure")
+			if firstErr == nil {
+				firstErr = itemErr
+			}
+			if errors.Is(itemErr, errRegistrationPending) {
+				// confirmVideoRegistration already reported the recoverable state.
+				continue
+			}
 			if errors.Is(itemErr, context.Canceled) {
 				emit(ui.VideoUploadProgress{
 					QueueID: item.QueueID,
@@ -725,9 +899,6 @@ func (s *Service) UploadVideoBatch(ctx context.Context, req ui.VideoUploadBatchR
 					Stage:   "failed",
 					Error:   safeVideoUploadError(itemErr),
 				})
-			}
-			if firstErr == nil {
-				firstErr = itemErr
 			}
 			continue
 		}
@@ -768,7 +939,7 @@ func (s *Service) uploadSingleVideoItem(
 	}
 	defer file.Close()
 	stat, err := file.Stat()
-	if err != nil || stat.IsDir() || stat.Size() < 1 {
+	if err != nil || !stat.Mode().IsRegular() || stat.Size() < 1 || (item.SizeBytes > 0 && stat.Size() != item.SizeBytes) {
 		return ErrInvalid
 	}
 	fileSize := stat.Size()
@@ -834,23 +1005,33 @@ func (s *Service) uploadSingleVideoItem(
 	if err != nil {
 		return err
 	}
-	emit(ui.VideoUploadProgress{
-		QueueID:       item.QueueID,
-		Stage:         "validating",
-		UploadedBytes: fileSize,
-		TotalBytes:    fileSize,
-	})
-	projection, err := s.client.WaitUploadRegistration(ctx, ticketRes.Ticket.OperationID, "videos")
-	if err != nil {
-		return err
+	item.RegistrationID = ticketRes.Ticket.OperationID
+	item.SizeBytes = fileSize
+	return s.confirmVideoRegistration(ctx, item, emit)
+}
+
+var errRegistrationPending = errors.New("upload registration not confirmed")
+
+func (s *Service) confirmVideoRegistration(ctx context.Context, item ui.VideoUploadItemSpec, emit func(ui.VideoUploadProgress)) error {
+	progress := ui.VideoUploadProgress{QueueID: item.QueueID, RegistrationID: item.RegistrationID, Stage: "validating", UploadedBytes: item.SizeBytes, TotalBytes: item.SizeBytes}
+	emit(progress)
+	var projection cloud.UploadProjection
+	err := ctx.Err()
+	if err == nil {
+		projection, err = s.client.WaitUploadRegistration(ctx, item.RegistrationID, "videos")
 	}
-	emit(ui.VideoUploadProgress{
-		QueueID:       item.QueueID,
-		Stage:         "registered",
-		UploadedBytes: fileSize,
-		TotalBytes:    fileSize,
-		ResourceID:    projection.ItemID,
-	})
+	if err != nil {
+		if projection.ReservationReleased {
+			return err
+		}
+		progress.Stage = "unconfirmed"
+		emit(progress)
+		return errors.Join(errRegistrationPending, err)
+	}
+	progress.Stage = "registered"
+	progress.ResourceID = projection.ItemID
+	progress.RegistrationID = ""
+	emit(progress)
 	return nil
 }
 
@@ -975,12 +1156,14 @@ func (s *Service) LoadDiagnostics(context.Context) (ui.Diagnostics, error) {
 }
 
 func (s *Service) LoadRuntimeOverview(context.Context) (ui.RuntimeOverview, error) {
-	catalogSnapshot := s.catalog.Current()
-
 	s.mountMu.Lock()
+	catalogSnapshot := s.catalog.Current()
 	mounted := s.mounted != nil
 	mountPoint := s.mountPoint
+	handles := 0
+	pending := mounted && (s.mountedGeneration == 0 || s.mountedGeneration != catalogSnapshot.Generation)
 	if s.mounted != nil {
+		handles = s.mounted.Activity().Count()
 		mountPoint = s.mounted.MountPoint()
 	}
 	storage := s.storageSummaryLocked()
@@ -992,6 +1175,8 @@ func (s *Service) LoadRuntimeOverview(context.Context) (ui.RuntimeOverview, erro
 		CredentialStore: credentialStoreLabel(runtime.GOOS),
 		Mount: ui.MountSummary{
 			Mounted:           mounted,
+			ActiveHandles:     handles,
+			PendingUnmount:    pending,
 			ReadOnly:          true,
 			MountLabel:        safeMountLabel(mounted, mountPoint),
 			StatusDescription: mountStatusDescription(runtime.GOOS, mounted, catalogSnapshot.IsReady()),
@@ -1003,6 +1188,57 @@ func (s *Service) LoadRuntimeOverview(context.Context) (ui.RuntimeOverview, erro
 	}, nil
 }
 
+// ResolveMaterialDragPaths returns only paths from the active authorized
+// catalog and mounted generation. It never exposes preview URLs or cache
+// files to native drag and drop.
+func (s *Service) ResolveMaterialDragPaths(ctx context.Context, ids []string) (ui.MaterialDragResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ui.MaterialDragResult{}, err
+	}
+	// A synchronous drag gesture must not wait on network pagination or unmount.
+	if !s.mountMu.TryLock() {
+		return ui.MaterialDragResult{}, ports.ErrUnavailable
+	}
+	defer s.mountMu.Unlock()
+	if s.mounted == nil {
+		return ui.MaterialDragResult{}, ports.ErrUnavailable
+	}
+	mountPoint := strings.TrimSpace(s.mounted.MountPoint())
+	if runtime.GOOS == "windows" && len(mountPoint) == 2 && mountPoint[1] == ':' {
+		mountPoint += string(filepath.Separator)
+	}
+	if !filepath.IsAbs(mountPoint) || strings.HasPrefix(filepath.ToSlash(mountPoint), "//") || mountPoint == "/" {
+		return ui.MaterialDragResult{}, ports.ErrUnavailable
+	}
+	snapshot := s.catalog.Current()
+	if !snapshot.IsReady() || snapshot.Generation != s.mountedGeneration || snapshot.SubjectID != s.auth.SubjectID() {
+		return ui.MaterialDragResult{}, ports.ErrUnavailable
+	}
+	byID := make(map[string]domain.AuthorizedFile, len(snapshot.Files))
+	for _, file := range snapshot.Files {
+		byID[file.MaterialID] = file
+	}
+	result := ui.MaterialDragResult{}
+	seen := make(map[string]struct{}, len(ids))
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		file, ok := byID[id]
+		if !ok || file.SubjectID != snapshot.SubjectID || file.CatalogGeneration != snapshot.Generation || file.Validate() != nil {
+			result.MissingIDs = append(result.MissingIDs, id)
+			continue
+		}
+		result.Paths = append(result.Paths, filepath.Join(mountPoint, filepath.FromSlash(strings.ReplaceAll(file.RelativePath, "\\", "/"))))
+	}
+	return result, nil
+}
+
 func (s *Service) ClearMediaCache(context.Context) (ui.StorageSummary, error) {
 	s.mountMu.Lock()
 	defer s.mountMu.Unlock()
@@ -1011,7 +1247,13 @@ func (s *Service) ClearMediaCache(context.Context) (ui.StorageSummary, error) {
 	if !ok {
 		return ui.StorageSummary{BlockSizeBytes: defaultMediaBlockSize, Encrypted: true}, ErrUnavailable
 	}
-	cleared := inspector.Clear()
+	var cleared cache.Snapshot
+	clearCache := func() { cleared = inspector.Clear() }
+	if s.mounted == nil {
+		clearCache()
+	} else if !s.mounted.Activity().WhileIdle(clearCache) {
+		return ui.StorageSummary{}, ui.ErrMountBusy
+	}
 	after := inspector.Snapshot()
 	s.recorder.Count("cache.clear")
 	return ui.StorageSummary{

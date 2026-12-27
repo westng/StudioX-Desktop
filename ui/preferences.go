@@ -134,6 +134,9 @@ type AppearancePalette struct {
 
 // Preferences stores strictly non-sensitive desktop presentation settings.
 type Preferences struct {
+	HoverAutoplay      bool              `json:"hover_autoplay"`
+	PreviewSound       bool              `json:"preview_sound"`
+	HoverLoop          bool              `json:"hover_loop"`
 	ThemeMode          string            `json:"theme_mode"`
 	SeparateLightDark  bool              `json:"separate_light_dark"`
 	DarkPalette        AppearancePalette `json:"dark_palette"`
@@ -179,6 +182,8 @@ func defaultLightPalette() AppearancePalette {
 
 func DefaultPreferences() Preferences {
 	return Preferences{
+		HoverAutoplay:      true,
+		HoverLoop:          true,
 		ThemeMode:          ThemeModeDark,
 		SeparateLightDark:  false,
 		DarkPalette:        defaultDarkPalette(),
@@ -334,6 +339,9 @@ func normalizePreferences(prefs Preferences) Preferences {
 	if prefs.Contrast >= 0 && prefs.Contrast <= 100 {
 		normalized.Contrast = prefs.Contrast
 	}
+	normalized.HoverAutoplay = prefs.HoverAutoplay
+	normalized.PreviewSound = prefs.PreviewSound
+	normalized.HoverLoop = prefs.HoverLoop
 	normalized.PointerCursor = prefs.PointerCursor
 	switch prefs.MaterialsLayout {
 	case "grid", "list":

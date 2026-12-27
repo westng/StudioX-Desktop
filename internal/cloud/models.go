@@ -1,6 +1,7 @@
 package cloud
 
 import (
+	"context"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -87,6 +88,7 @@ func (q ListQuery) normalized() (ListQuery, error) {
 }
 
 type Material struct {
+	PosterURL        string   `json:"-"`
 	ID               string   `json:"id"`
 	VersionID        string   `json:"current_version_id"`
 	Name             string   `json:"name,omitempty"`
@@ -127,6 +129,7 @@ func (TicketRequest) String() string   { return "[ticket request redacted]" }
 func (TicketRequest) GoString() string { return "[ticket request redacted]" }
 
 type MediaTicket struct {
+	previewSession context.Context
 	// Identity fields are copied from the locally validated request. The current
 	// Cloud ticket API does not echo them in its response.
 	SubjectID      string
@@ -135,6 +138,7 @@ type MediaTicket struct {
 	SizeBytes      int64
 	ContentDigest  string
 	ReadBinding    string
+	MIMEType       string   `json:"-"`
 	ReadURI        *url.URL `json:"-"`
 	ExpiresAt      int64    `json:"-"`
 	Status         string   `json:"-"`

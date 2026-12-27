@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	mygoui "github.com/egoist/mygo/ui"
 )
 
@@ -33,6 +35,18 @@ type fakeService struct {
 	diagnostics func(context.Context) (Diagnostics, error)
 	overview    func(context.Context) (RuntimeOverview, error)
 	clearCache  func(context.Context) (StorageSummary, error)
+}
+
+type dragPathFakeService struct {
+	fakeService
+	result MaterialDragResult
+	err    error
+	ids    []string
+}
+
+func (f *dragPathFakeService) ResolveMaterialDragPaths(_ context.Context, ids []string) (MaterialDragResult, error) {
+	f.ids = append([]string(nil), ids...)
+	return f.result, f.err
 }
 
 type classifiedTestError struct {
@@ -171,10 +185,10 @@ func TestUnconfiguredAppKeepsBusinessActionsUnavailable(t *testing.T) {
 		t.Fatalf("unconfigured login returned a success-like result: %+v, %v", login, err)
 	}
 	materials, err := app.fetchMaterials(context.Background(), SearchRequest{Sequence: 1})
-	if err != nil || !materials.Empty || materials.Text != "" {
+	if err != nil || !materials.Empty || materials.Items != nil {
 		t.Fatalf("unconfigured materials returned content: %+v, %v", materials, err)
 	}
-	collections, err := app.fetchCollections(context.Background(), 1)
+	collections, err := app.fetchCollections(context.Background(), collectionListRequest{Sequence: 1})
 	if err != nil || !collections.Empty || collections.Text != "" {
 		t.Fatalf("unconfigured collections returned content: %+v, %v", collections, err)
 	}
@@ -244,8 +258,8 @@ func TestMaterialSearchPassesQueryAndMapsResults(t *testing.T) {
 	if err != nil || result.Error != "" || result.Empty {
 		t.Fatalf("material search did not return the service result: %+v, %v", result, err)
 	}
-	if result.Text != "•  海边素材    风景 · 可用" {
-		t.Fatalf("unexpected material projection %q", result.Text)
+	if result.Items == nil || len(result.Items.Items) != 1 || result.Items.Items[0].ID != "m-1" {
+		t.Fatalf("unexpected material result: %+v", result)
 	}
 }
 
@@ -322,6 +336,36 @@ func newSignedInTestApp() *App {
 	app.materialsEmpty.Set(false)
 	app.materialsTotal.Set(3)
 	return app
+}
+
+func TestMaterialDragDataUsesOnlyResolvedMountedPaths(t *testing.T) {
+	root := t.TempDir()
+	service := &dragPathFakeService{result: MaterialDragResult{
+		Paths:      []string{filepath.Join(root, "clip-one.mp4"), filepath.Join(root, "clip-two.mov")},
+		MissingIDs: []string{"m-3"},
+	}}
+	app := NewApp(service)
+	app.signedIn.Set(true)
+	app.materialsItems.Set(&materialListSnapshot{Items: []Material{
+		{ID: "m-1", Name: "one.mp4"},
+		{ID: "m-2", Name: "two.mov"},
+		{ID: "m-3", Name: "three.mov"},
+	}})
+	app.selectedMaterialIDs.Set("m-1,m-2,m-3")
+	data := app.materialDragData(mediaCardItem{Material: Material{ID: "m-1"}})
+	paths, err := data.Files()
+	if err != nil || !slices.Equal(paths, service.result.Paths) {
+		t.Fatalf("drag data paths = %v, error %v", paths, err)
+	}
+	if !slices.Equal(service.ids, []string{"m-1", "m-2", "m-3"}) {
+		t.Fatalf("resolver received IDs %v", service.ids)
+	}
+	if app.dragNotice.Peek() != "可拖出 2 项，已跳过 1 项不可用素材" {
+		t.Fatalf("partial drag notice = %q", app.dragNotice.Peek())
+	}
+	if _, ok := data.Preferred(transfer.FileList); !ok {
+		t.Fatal("native file-list representation is missing")
+	}
 }
 
 func TestShellSidebarExpandedAndCollapsedLayout(t *testing.T) {
@@ -467,6 +511,7 @@ func TestSettingsSidebarCoversAllSectionsAndSearchFilters(t *testing.T) {
 	}{
 		{navLabel: "常规", expectedTitle: "素材浏览"},
 		{navLabel: "外观", expectedTitle: "颜色模式"},
+		{navLabel: "播放设置", expectedTitle: "悬停自动播放"},
 		{navLabel: "键盘快捷键", expectedTitle: "打开系统设置"},
 		{navLabel: "挂载与授权", expectedTitle: "授权目录"},
 		{navLabel: "设备存储", expectedTitle: "加密媒体块缓存"},
@@ -886,8 +931,11 @@ func TestFetchMaterialTagsMapsForbiddenErrorSafely(t *testing.T) {
 
 func TestMaterialCardClickOpensRightPreviewDrawerAndStepsThroughItems(t *testing.T) {
 	var previewedIDs []string
+	var previewMu sync.Mutex
 	app := NewApp(fakeService{
 		preview: func(_ context.Context, materialID, kind string) (MaterialPreview, error) {
+			previewMu.Lock()
+			defer previewMu.Unlock()
 			previewedIDs = append(previewedIDs, materialID+":"+kind)
 			return MaterialPreview{Kind: kind, Unsupported: true, Note: "测试预览已就绪"}, nil
 		},
@@ -924,8 +972,11 @@ func TestMaterialCardClickOpensRightPreviewDrawerAndStepsThroughItems(t *testing
 	}
 
 	outcome, err := app.fetchMaterialPreview(context.Background(), app.previewRequest.Peek())
-	if err != nil || outcome.Error != "" || len(previewedIDs) == 0 || previewedIDs[len(previewedIDs)-1] != "101:video" {
-		t.Fatalf("unexpected preview fetch: outcome=%+v ids=%v err=%v", outcome, previewedIDs, err)
+	previewMu.Lock()
+	gotIDs := append([]string(nil), previewedIDs...)
+	previewMu.Unlock()
+	if err != nil || outcome.Error != "" || len(gotIDs) == 0 || gotIDs[len(gotIDs)-1] != "101:video" {
+		t.Fatalf("unexpected preview fetch: outcome=%+v ids=%v err=%v", outcome, gotIDs, err)
 	}
 
 	if err := tester.Click("下一个素材"); err != nil {
@@ -1004,7 +1055,7 @@ func TestMaterialHoverSelectBadgeAndFloatingBottomToolbar(t *testing.T) {
 		t.Fatal("expected multi-selection bottom toolbar to switch to 打包下载")
 	}
 
-	if err := tester.Click("全选本页"); err != nil {
+	if err := tester.Click("全选已加载素材"); err != nil {
 		t.Fatalf("failed to click select all: %v", err)
 	}
 	tester.Frame()
@@ -1264,6 +1315,48 @@ func TestMaterialPreviewSingleDownloadAndToolbarPackageDownload(t *testing.T) {
 	canceledOutcome, err := app.performMaterialDownload(context.Background(), req)
 	if err != nil || !canceledOutcome.Canceled || canceledOutcome.Error != "" {
 		t.Fatalf("expected canceled save dialog to return cleanly, got %+v err=%v", canceledOutcome, err)
+	}
+}
+
+func TestUploadRecheckSurvivesCancelAndLateProgress(t *testing.T) {
+	app := NewApp(fakeService{uploadVids: func(_ context.Context, req VideoUploadBatchRequest, emit func(VideoUploadProgress)) error {
+		if len(req.Items) != 1 || req.Items[0].RegistrationID != "op-1" {
+			t.Fatal("lost registration reference")
+		}
+		emit(VideoUploadProgress{QueueID: "q", Stage: "validating", RegistrationID: "op-1"})
+		emit(VideoUploadProgress{QueueID: "q", Stage: "registered", ResourceID: 12})
+		return nil
+	}})
+	app.signedIn.Set(true)
+	app.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: []videoUploadQueueItem{{ID: "q", State: "unconfirmed", RegistrationID: "op-1"}}})
+	app.startVideoUploadPublish("q")
+	seq := app.videoUploadPublishSeq.Peek()
+	if seq == 0 {
+		t.Fatal("registration check required directory or local file")
+	}
+	app.cancelVideoUploadBatch()
+	canceled, _ := app.performVideoUploadPublish(context.Background(), seq)
+	app.finishVideoUpload(canceled)
+	app.videoUploadBusy.Set(false)
+	if row := app.videoUploadQueueItemsPeek()[0]; row.State != "unconfirmed" || row.RegistrationID != "op-1" {
+		t.Fatal("cancel lost registration")
+	}
+	var posted []func()
+	app.uiPost = func(fn func()) { posted = append(posted, fn) }
+	app.startVideoUploadPublish("q")
+	outcome, _ := app.performVideoUploadPublish(context.Background(), app.videoUploadPublishSeq.Peek())
+	app.finishVideoUpload(outcome)
+	if row := app.videoUploadQueueItemsPeek()[0]; row.State != "registered" || row.ResourceID != 12 || row.RegistrationID != "" {
+		t.Fatal("final result must settle queue before late progress")
+	}
+	app.resetVideoUploadState()
+	app.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: []videoUploadQueueItem{{ID: "q", State: "queued"}}})
+	app.videoUploadBusy.Set(true)
+	for _, fn := range posted {
+		fn()
+	}
+	if app.videoUploadQueueItemsPeek()[0].State != "queued" {
+		t.Fatal("stale progress reached a new queue")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/westng/StudioX-Desktop/internal/cache"
 	"github.com/westng/StudioX-Desktop/internal/catalog"
 	"github.com/westng/StudioX-Desktop/internal/cloud"
@@ -27,6 +28,10 @@ const (
 )
 
 func main() {
+	mygo.App.SetName(ui.AppDisplayName)
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
 	applicationService, err := newService()
 	if err != nil {
 		log.Fatal("StudioX could not initialize secure storage or media cache")
@@ -89,7 +94,7 @@ func newService() (ui.Service, error) {
 		tickets,
 		media.HTTPRangeSource{Client: &http.Client{Timeout: 90 * time.Second}},
 		blocks,
-		authorizedCatalog,
+		tickets,
 		mediaRangeBlockSize,
 	)
 	if err != nil {

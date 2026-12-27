@@ -11,6 +11,7 @@ import (
 )
 
 var ErrUnavailable = errors.New("studiox platform capability is unavailable")
+var ErrDriveOccupied = errors.New("mount drive is already in use")
 
 // CredentialStore stores opaque account material in the current user's secure
 // credential vault. Implementations must never write tokens to plain files.
@@ -41,16 +42,18 @@ type File struct {
 }
 
 type Mount interface {
+	Activity() *MountActivity
 	MountPoint() string
 	Close(ctx context.Context) error
 }
 
 // UnavailableMount lets the application report a deterministic capability
 // error before a platform extension or driver has been installed.
-type UnavailableMount struct{}
+type UnavailableMount struct{ activity MountActivity }
 
-func (UnavailableMount) MountPoint() string          { return "" }
-func (UnavailableMount) Close(context.Context) error { return nil }
+func (m *UnavailableMount) Activity() *MountActivity  { return &m.activity }
+func (*UnavailableMount) MountPoint() string          { return "" }
+func (*UnavailableMount) Close(context.Context) error { return nil }
 
 // ValidateReadArgs is shared by platform callbacks before delegating to the
 // media engine.

@@ -49,6 +49,12 @@ func New(client Cloud, store *catalog.Store) (*Synchronizer, error) {
 // listing. A failed refresh atomically publishes an empty catalog, revoking
 // previously authorized files.
 func (s *Synchronizer) Sync(ctx context.Context) (domain.CatalogSnapshot, error) {
+	return s.SyncForMount(ctx, nil)
+}
+
+// SyncForMount may keep a generation used by an editor only when a fresh,
+// complete listing proves every identity and binding is unchanged.
+func (s *Synchronizer) SyncForMount(ctx context.Context, retain func(generation uint64) bool) (domain.CatalogSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -116,6 +122,9 @@ func (s *Synchronizer) Sync(ctx context.Context) (domain.CatalogSnapshot, error)
 		return domain.CatalogSnapshot{}, ErrInvalidCatalog
 	}
 
+	if retain != nil && sameFiles(current, snapshot) && retain(current.Generation) {
+		return current, nil
+	}
 	var published bool
 	if current.SubjectID == subjectID && current.Generation != 0 {
 		published = s.store.Publish(snapshot)
@@ -129,6 +138,23 @@ func (s *Synchronizer) Sync(ctx context.Context) (domain.CatalogSnapshot, error)
 		return domain.CatalogSnapshot{}, ErrInvalidCatalog
 	}
 	return snapshot, nil
+}
+
+func sameFiles(current, next domain.CatalogSnapshot) bool {
+	if current.SubjectID != next.SubjectID || len(current.Files) != len(next.Files) {
+		return false
+	}
+	byID := make(map[string]domain.AuthorizedFile, len(current.Files))
+	for _, file := range current.Files {
+		byID[file.MaterialID] = file
+	}
+	for _, file := range next.Files {
+		file.CatalogGeneration = current.Generation
+		if byID[file.MaterialID] != file {
+			return false
+		}
+	}
+	return true
 }
 
 // Revoke atomically replaces the current authorization catalog with an empty

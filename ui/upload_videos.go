@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -51,6 +52,10 @@ func (a *App) postUI(fn func()) {
 
 func (a *App) resetVideoUploadState() {
 	a.cancelVideoUploadBatch()
+	a.videoUploadPublishSeq.Set(0)
+	a.videoUploadPickerReq.Set(0)
+	a.videoUploadWorkspaceReq.Set(0)
+	a.videoUploadCreateReq.Set(videoUploadCreateDirRequest{})
 	a.videoUploadWorkspace.Set(nil)
 	a.videoUploadLoading.Set(false)
 	a.videoUploadError.Set("")
@@ -583,7 +588,7 @@ func (a *App) videoUploadEditableTargets(reactive bool) []videoUploadQueueItem {
 	}
 	out := make([]videoUploadQueueItem, 0, len(targetIDs))
 	for _, item := range snap.Items {
-		if targetSet[item.ID] && item.State != "registered" {
+		if targetSet[item.ID] && item.State != "registered" && item.RegistrationID == "" {
 			out = append(out, item)
 		}
 	}
@@ -738,11 +743,6 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 	if !a.ServiceAvailable() || !a.signedIn.Peek() || a.videoUploadBusy.Peek() {
 		return
 	}
-	dir := a.currentVideoUploadDirectoryPeek()
-	if dir == nil || dir.ID >= 0 || !dir.CanUpload {
-		a.videoUploadError.Set("请先选择允许上传的目标成片目录。")
-		return
-	}
 	var candidates []videoUploadQueueItem
 	if onlyItemID != "" {
 		for _, item := range a.videoUploadQueueItemsPeek() {
@@ -758,7 +758,17 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 		a.videoUploadError.Set("当前没有待发布的成片文件。")
 		return
 	}
+	var parentID int64
+	dir := a.currentVideoUploadDirectoryPeek()
 	for _, item := range candidates {
+		if item.RegistrationID != "" {
+			continue
+		}
+		if dir == nil || dir.ID >= 0 || !dir.CanUpload {
+			a.videoUploadError.Set("请先选择允许上传的目标成片目录。")
+			return
+		}
+		parentID = dir.ID
 		if len(item.TagIDs) == 0 {
 			a.videoUploadError.Set("请先为所有待发布成片选择至少一个成片标签。")
 			a.videoUploadActiveID.Set(item.ID)
@@ -766,17 +776,24 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 		}
 	}
 
+	a.videoUploadStarted = time.Now()
+	a.videoUploadTotal = 0
+	a.videoUploadTransferred = 0
 	specs := make([]VideoUploadItemSpec, 0, len(candidates))
 	targetSet := make(map[string]bool, len(candidates))
 	for _, item := range candidates {
 		targetSet[item.ID] = true
+		if item.RegistrationID == "" {
+			a.videoUploadTotal += item.SizeBytes
+		}
 		specs = append(specs, VideoUploadItemSpec{
-			QueueID:      item.ID,
-			LocalPath:    item.LocalPath,
-			FileName:     item.FileName,
-			RelativePath: item.RelativePath,
-			SizeBytes:    item.SizeBytes,
-			TagIDs:       append([]string(nil), item.TagIDs...),
+			RegistrationID: item.RegistrationID,
+			QueueID:        item.ID,
+			LocalPath:      item.LocalPath,
+			FileName:       item.FileName,
+			RelativePath:   item.RelativePath,
+			SizeBytes:      item.SizeBytes,
+			TagIDs:         append([]string(nil), item.TagIDs...),
 		})
 	}
 
@@ -784,8 +801,12 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 	for idx := range items {
 		if targetSet[items[idx].ID] {
 			items[idx].State = "queued"
-			items[idx].UploadedBytes = 0
-			items[idx].Message = "等待开始上传"
+			if items[idx].RegistrationID == "" {
+				items[idx].UploadedBytes = 0
+				items[idx].Message = "等待开始上传"
+			} else {
+				items[idx].Message = "等待核对登记"
+			}
 		}
 	}
 	a.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: items})
@@ -794,7 +815,7 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 	seq := a.sequence
 	a.videoUploadMu.Lock()
 	a.videoUploadPendingBatches[seq] = VideoUploadBatchRequest{
-		ParentID: dir.ID,
+		ParentID: parentID,
 		Items:    specs,
 	}
 	a.videoUploadMu.Unlock()
@@ -806,112 +827,180 @@ func (a *App) startVideoUploadPublish(onlyItemID string) {
 }
 
 func (a *App) cancelVideoUploadBatch() {
+	seq := a.videoUploadPublishSeq.Peek()
 	a.videoUploadMu.Lock()
-	cancel := a.videoUploadCancel
-	a.videoUploadMu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer a.videoUploadMu.Unlock()
+	delete(a.videoUploadPendingBatches, seq)
+	if a.videoUploadRunning == seq && a.videoUploadCancel != nil {
+		a.videoUploadCancel()
 	}
+}
+
+type videoUploadFinal struct {
+	items map[string]VideoUploadProgress
 }
 
 func (a *App) performVideoUploadPublish(ctx context.Context, sequence uint64) (videoUploadPublishOutcome, error) {
 	if sequence == 0 {
 		return videoUploadPublishOutcome{}, nil
 	}
+	runCtx, cancel := context.WithCancel(ctx)
 	a.videoUploadMu.Lock()
 	req, exists := a.videoUploadPendingBatches[sequence]
 	delete(a.videoUploadPendingBatches, sequence)
-	a.videoUploadMu.Unlock()
-	if !exists || len(req.Items) == 0 {
-		return videoUploadPublishOutcome{Sequence: sequence}, nil
+	if exists {
+		a.videoUploadRunning = sequence
+		a.videoUploadCancel = cancel
 	}
-	uploader, ok := a.service.(videoUploader)
-	if !ok {
-		return videoUploadPublishOutcome{Sequence: sequence, Error: "当前客户端未启用成片上传服务。"}, nil
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	a.videoUploadMu.Lock()
-	a.videoUploadCancel = cancel
 	a.videoUploadMu.Unlock()
 	defer func() {
 		cancel()
 		a.videoUploadMu.Lock()
-		a.videoUploadCancel = nil
-		a.videoUploadMu.Unlock()
+		defer a.videoUploadMu.Unlock()
+		if a.videoUploadRunning == sequence {
+			a.videoUploadRunning = 0
+			a.videoUploadCancel = nil
+		}
 	}()
-
+	result := videoUploadPublishOutcome{Sequence: sequence}
+	if !exists {
+		result.Notice = "已取消本批成片上传。"
+		return result, nil
+	}
+	uploader, ok := a.service.(videoUploader)
+	if !ok {
+		result.Error = "当前客户端未启用成片上传服务。"
+		return result, nil
+	}
+	final := &videoUploadFinal{items: make(map[string]VideoUploadProgress, len(req.Items))}
+	result.final = final
 	err := uploader.UploadVideoBatch(runCtx, req, func(progress VideoUploadProgress) {
+		final.items[progress.QueueID] = progress
 		a.postUI(func() {
-			a.applyVideoUploadProgress(progress)
+			if a.videoUploadPublishSeq.Peek() == sequence && a.videoUploadBusy.Peek() {
+				a.applyVideoUploadProgress(progress)
+			}
 		})
 	})
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return videoUploadPublishOutcome{Sequence: sequence, Notice: "已取消本批成片上传。"}, nil
+	var registered, uncertain int
+	for _, item := range req.Items {
+		last := final.items[item.QueueID]
+		if last.Stage == "registered" && last.ResourceID > 0 {
+			registered++
 		}
-		return videoUploadPublishOutcome{
-			Sequence: sequence,
-			Error:    videoUploadPublishFailureMessage(err),
-		}, nil
+		if last.Stage == "unconfirmed" {
+			uncertain++
+		}
 	}
-	return videoUploadPublishOutcome{
-		Sequence: sequence,
-		Notice:   fmt.Sprintf("已成功发布 %d 个成片，已进入成片审核。", len(req.Items)),
-	}, nil
+	switch {
+	case uncertain > 0:
+		result.Error = fmt.Sprintf("已登记 %d 项，%d 项待确认。点击核对登记可查询原任务。", registered, uncertain)
+	case errors.Is(err, context.Canceled):
+		result.Notice = "已取消本批成片上传。"
+	case err != nil:
+		result.Error = videoUploadPublishFailureMessage(err)
+	case registered != len(req.Items):
+		result.Error = "部分成片尚未确认登记，请检查队列。"
+	default:
+		result.Notice = fmt.Sprintf("已成功发布 %d 个成片，已进入成片审核。", registered)
+	}
+	return result, nil
+}
+
+// A batch may fail before per-file progress starts. Settle all queued rows,
+// including when the async result reaches the UI before the last progress post.
+func (a *App) finishVideoUpload(result videoUploadPublishOutcome) {
+	items := a.videoUploadQueueItemsPeek()
+	for i := range items {
+		item := &items[i]
+		if result.final != nil {
+			if progress, ok := result.final.items[item.ID]; ok {
+				a.updateVideoUploadItem(item, progress)
+			}
+		}
+		switch item.State {
+		case "queued", "waiting_admission", "uploading", "validating":
+			if item.RegistrationID != "" {
+				item.State = "unconfirmed"
+				item.Message = "等待核对云端登记"
+			} else if result.Error != "" {
+				item.State = "failed"
+				item.Message = result.Error
+			} else {
+				item.State = "aborted"
+				item.Message = "已取消，可重新发布"
+			}
+		}
+	}
+	a.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: items})
 }
 
 func (a *App) applyVideoUploadProgress(progress VideoUploadProgress) {
 	items := a.videoUploadQueueItemsPeek()
-	changed := false
-	for idx := range items {
-		if items[idx].ID != progress.QueueID {
-			continue
+	for i := range items {
+		if items[i].ID == progress.QueueID {
+			a.updateVideoUploadItem(&items[i], progress)
+			a.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: items})
+			return
 		}
-		items[idx].State = progress.Stage
-		if progress.UploadedBytes > 0 {
-			items[idx].UploadedBytes = progress.UploadedBytes
-		}
-		if progress.TotalBytes > 0 {
-			items[idx].SizeBytes = progress.TotalBytes
-		}
-		if progress.ResourceID > 0 {
-			items[idx].ResourceID = progress.ResourceID
-		}
-		switch progress.Stage {
-		case "waiting_admission":
-			items[idx].Message = "正在申请上传许可…"
-		case "uploading":
-			pct := 0
-			if items[idx].SizeBytes > 0 {
-				pct = int(items[idx].UploadedBytes * 100 / items[idx].SizeBytes)
-				if pct > 100 {
-					pct = 100
-				}
-			}
-			items[idx].Message = fmt.Sprintf("上传中 %d%%", pct)
-		case "validating":
-			items[idx].Message = "字节已上传，等待云端成片登记…"
-		case "registered":
-			if items[idx].ResourceID > 0 {
-				items[idx].Message = fmt.Sprintf("成片已登记 #%d", items[idx].ResourceID)
-			} else {
-				items[idx].Message = "成片已登记"
-			}
-		case "aborted":
-			items[idx].Message = "已取消，可重新发布"
-		case "failed":
-			if progress.Error != "" {
-				items[idx].Message = progress.Error
-			} else {
-				items[idx].Message = "上传失败，可重试"
-			}
-		}
-		changed = true
-		break
 	}
-	if changed {
-		a.videoUploadQueue.Set(&videoUploadQueueSnapshot{Items: items})
+}
+
+func (a *App) updateVideoUploadItem(item *videoUploadQueueItem, progress VideoUploadProgress) {
+	if item.State == "registered" {
+		return
+	}
+	if progress.Stage == "registered" && progress.ResourceID <= 0 {
+		return
+	}
+	if progress.Stage == "registered" && item.RegistrationID == "" && item.State == "waiting_admission" {
+		// A duplicate was already registered, so these bytes need no transfer.
+		a.videoUploadTotal = max(0, a.videoUploadTotal-item.SizeBytes)
+	}
+	if progress.Stage == "uploading" && progress.UploadedBytes > item.UploadedBytes {
+		a.videoUploadTransferred += progress.UploadedBytes - item.UploadedBytes
+	}
+	item.RegistrationID = progress.RegistrationID
+	item.State = progress.Stage
+	if progress.UploadedBytes > 0 {
+		item.UploadedBytes = progress.UploadedBytes
+	}
+	if progress.TotalBytes > 0 {
+		item.SizeBytes = progress.TotalBytes
+	}
+	if progress.ResourceID > 0 {
+		item.ResourceID = progress.ResourceID
+	}
+	switch progress.Stage {
+	case "waiting_admission":
+		item.Message = "正在申请上传许可…"
+	case "uploading":
+		pct := 0
+		if item.SizeBytes > 0 {
+			pct = int(item.UploadedBytes * 100 / item.SizeBytes)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		item.Message = fmt.Sprintf("上传中 %d%%", pct)
+	case "unconfirmed":
+		item.Message = "已传完，云端登记待确认"
+	case "validating":
+		item.Message = "字节已上传，等待云端成片登记…"
+	case "registered":
+		if item.ResourceID > 0 {
+			item.Message = fmt.Sprintf("成片已登记 #%d", item.ResourceID)
+		} else {
+			item.Message = "成片已登记"
+		}
+	case "aborted":
+		item.Message = "已取消，可重新发布"
+	case "failed":
+		if progress.Error != "" {
+			item.Message = progress.Error
+		} else {
+			item.Message = "上传失败，可重试"
+		}
 	}
 }
 
@@ -1873,15 +1962,19 @@ func (a *App) videoUploadQueueCard(item videoUploadQueueItem, isSelected, isActi
 				}
 			})
 
-			if item.Message != "" && (item.State == "failed" || item.State == "aborted" || item.State == "validating") {
+			if item.Message != "" && (item.State == "failed" || item.State == "aborted" || item.State == "unconfirmed" || item.State == "validating") {
 				ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
 					msgColor := s.Palette.TextMuted
 					if item.State == "failed" {
 						msgColor = shellDangerSoftText
 					}
 					ui.Text(item.Message).Style(s.Grow(1), s.Width(0), s.MinWidth(0), s.SingleLine(true), s.FontSize(11), s.TextColor(msgColor))
-					if !busy && (item.State == "failed" || item.State == "aborted") {
-						ui.ButtonBase().Label("重试上传："+item.FileName).Style(
+					if !busy && (item.State == "failed" || item.State == "aborted" || item.State == "unconfirmed") {
+						retry := "重试"
+						if item.RegistrationID != "" {
+							retry = "核对登记"
+						}
+						ui.ButtonBase().Label(retry+"："+item.FileName).Style(
 							s.Height(22),
 							s.Padding(0, 8),
 							s.Radius(11),
@@ -1892,7 +1985,7 @@ func (a *App) videoUploadQueueCard(item videoUploadQueueItem, isSelected, isActi
 							s.Hover(s.Background(shellCanvasHover)),
 							s.Dynamic(a.interactiveCursorAttr),
 						).Children(func() {
-							ui.Text("重试").Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.NoWrap(true))
+							ui.Text(retry).Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.NoWrap(true))
 						}).OnClick(func() {
 							a.startVideoUploadPublish(item.ID)
 						})
@@ -1954,6 +2047,15 @@ func (a *App) videoUploadBottomBar() {
 				summary = fmt.Sprintf("共 %d 个 · 已发布 %d · 待发布 %s", len(items), registeredCount, pendingSize)
 			}
 
+			if a.videoUploadBusy.Get() && a.videoUploadTotal > 0 {
+				transferred := min(a.videoUploadTransferred, a.videoUploadTotal)
+				summary = fmt.Sprintf("本批 %d%% · %s / %s", transferred*100/a.videoUploadTotal, formatMaterialSize(transferred), formatMaterialSize(a.videoUploadTotal))
+				elapsed := time.Since(a.videoUploadStarted).Seconds()
+				if elapsed > 0 && transferred > 0 && transferred < a.videoUploadTotal {
+					speed := float64(transferred) / elapsed
+					summary += fmt.Sprintf(" · %s/s · 约 %d 秒", formatMaterialSize(int64(speed)), 1+int64(float64(a.videoUploadTotal-transferred)/speed))
+				}
+			}
 			ui.Row().Style(s.Grow(1), s.Width(0), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
 				studioIcon("folder").Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(dirColor))
 				ui.Text(dirLabel).Style(s.FontSize(12), s.TextColor(dirColor), s.NoWrap(true))
@@ -1982,10 +2084,19 @@ func (a *App) videoUploadBottomBar() {
 			candidates := a.videoUploadPublishCandidates(true)
 			selected := a.videoUploadSelectedSet()
 			dir := a.currentVideoUploadDirectory()
-			canPublish := !busy && dir != nil && dir.CanUpload && len(candidates) > 0 && !a.videoUploadLoading.Get()
+			checkOnly := len(candidates) > 0
+			for _, item := range candidates {
+				if item.RegistrationID == "" {
+					checkOnly = false
+					break
+				}
+			}
+			canPublish := !busy && len(candidates) > 0 && (checkOnly || (dir != nil && dir.CanUpload && !a.videoUploadLoading.Get()))
 			label := "发布全部成片"
 			if busy {
 				label = "正在发布…"
+			} else if checkOnly {
+				label = "核对登记"
 			} else if len(selected) > 0 {
 				label = "发布所选成片"
 			}
@@ -2042,6 +2153,8 @@ func videoUploadStateBadge(item videoUploadQueueItem) (string, s.Color) {
 		return "上传中", s.Palette.Accent
 	case "validating":
 		return "等待登记", s.Palette.Accent
+	case "unconfirmed":
+		return "待确认", shellDangerSoftText
 	case "registered":
 		if item.ResourceID > 0 {
 			return fmt.Sprintf("已登记 #%d", item.ResourceID), s.Hex("#22c55e")

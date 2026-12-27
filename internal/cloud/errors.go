@@ -27,11 +27,12 @@ const (
 // Error deliberately contains a stable message and status only. It never stores
 // a bearer token, ticket, URL or raw response body.
 type Error struct {
-	Code      ErrorCode
-	Status    int
-	Message   string
-	Retryable bool
-	Cause     error
+	Code              ErrorCode
+	Status            int
+	Message           string
+	Retryable         bool
+	RetryAfterSeconds int
+	Cause             error
 }
 
 func (e *Error) Error() string {

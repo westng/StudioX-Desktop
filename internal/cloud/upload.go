@@ -536,6 +536,9 @@ func (c *Client) GetUploadResult(ctx context.Context, operationID, afterCursor s
 		projection.ReservationReleased = raw.Operation.Recovery.ReservationReleased
 	}
 	if raw.Item != nil {
+		if raw.Item.BusinessType != "" && raw.Item.BusinessType != projection.BusinessType {
+			return UploadProjection{}, invalidResponse("upload result asset business type mismatch", nil)
+		}
 		projection.ItemID = raw.Item.ID
 	}
 	return projection, nil

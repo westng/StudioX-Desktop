@@ -11,6 +11,13 @@ import (
 	syswindows "golang.org/x/sys/windows"
 )
 
+func TestDriveOccupied(t *testing.T) {
+	drives := uint32(1<<18 | 1<<25)
+	if !driveOccupied("s:", drives) || !driveOccupied("Z:", drives) || driveOccupied("T:", drives) {
+		t.Fatal("incorrect logical drive mapping")
+	}
+}
+
 func TestValidDriveMountPoint(t *testing.T) {
 	for _, value := range []string{"S:", "s:", "Z:"} {
 		if !validDriveMountPoint(value) {

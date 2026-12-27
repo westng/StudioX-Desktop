@@ -25,6 +25,32 @@ func authorizedTestFile(t *testing.T) (domain.AuthorizedFile, *catalog.Store) {
 	return snapshot.Files[0], store
 }
 
+func TestLeaseAuthorizationFollowsLiveSession(t *testing.T) {
+	file, store := authorizedTestFile(t)
+	credentials := NewSessionCredentials()
+	provider, err := NewTicketLeaseProvider(&Client{tokens: credentials}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Authorize(file); !errors.Is(err, domain.ErrCatalogAuthorization) {
+		t.Fatal("unverified session accepted")
+	}
+	credentials.subjectID = file.SubjectID
+	if err := provider.Authorize(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := credentials.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Authorize(file); !errors.Is(err, domain.ErrCatalogAuthorization) {
+		t.Fatal("cleared session retained read access")
+	}
+	credentials.subjectID = "other-user"
+	if _, err := provider.Acquire(t.Context(), file); !errors.Is(err, domain.ErrCatalogAuthorization) {
+		t.Fatal("old mount reached new session")
+	}
+}
+
 func TestTicketLeaseProviderMapsCloudTicketToAuthorizedLease(t *testing.T) {
 	file, store := authorizedTestFile(t)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

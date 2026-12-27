@@ -28,8 +28,9 @@ type treeNode struct {
 }
 
 type readOnlyTree struct {
-	ctx  context.Context
-	root *treeNode
+	activity ports.MountActivity
+	ctx      context.Context
+	root     *treeNode
 }
 
 type readOnlyInfo struct {
@@ -194,6 +195,9 @@ func (t *readOnlyTree) openFile(name string, flag int) (*readOnlyHandle, error) 
 	if err != nil {
 		return nil, err
 	}
+	if t.ctx.Err() != nil || !t.activity.Open() {
+		return nil, os.ErrClosed
+	}
 	return &readOnlyHandle{tree: t, node: node}, nil
 }
 
@@ -208,6 +212,7 @@ type readOnlyHandle struct {
 	offset    int64
 	dirOffset int
 	closed    atomic.Bool
+	reads     sync.RWMutex
 }
 
 func (h *readOnlyHandle) Read(p []byte) (int, error) {
@@ -222,6 +227,8 @@ func (h *readOnlyHandle) Read(p []byte) (int, error) {
 }
 
 func (h *readOnlyHandle) ReadAt(p []byte, offset int64) (int, error) {
+	h.reads.RLock()
+	defer h.reads.RUnlock()
 	if h.closed.Load() {
 		return 0, os.ErrClosed
 	}
@@ -287,7 +294,14 @@ func (h *readOnlyHandle) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (h *readOnlyHandle) Close() error {
-	h.closed.Store(true)
+	if h.closed.Swap(true) {
+		return nil
+	}
+	// A final Close can race a positional read. Retain the handle until its
+	// last callback has finished using the media cache.
+	h.reads.Lock()
+	h.tree.activity.Release()
+	h.reads.Unlock()
 	return nil
 }
 

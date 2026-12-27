@@ -160,13 +160,7 @@ var loginAmbientMotionSpecs = []loginAmbientRowMotion{
 }
 
 type loginBackdropMotion struct {
-	pointerNormX  *ui.Signal[float32]
-	pointerNormY  *ui.Signal[float32]
-	pointerActive *ui.Signal[bool]
-	spotX         *ui.Animated
-	spotY         *ui.Animated
-	spotStrength  *ui.Animated
-	ambientPulse  *ui.Animated
+	ambientPulse *ui.Animated
 }
 
 func clampFloat32(value, minVal, maxVal float32) float32 {
@@ -181,41 +175,15 @@ func clampFloat32(value, minVal, maxVal float32) float32 {
 
 func (a *App) loginPage() {
 	motion := &loginBackdropMotion{
-		pointerNormX:  ui.NewSignal(float32(0.50)),
-		pointerNormY:  ui.NewSignal(float32(0.44)),
-		pointerActive: ui.NewSignal(false),
+		ambientPulse: ui.Loop(9*time.Second, ui.Bounce(ui.EaseInOut)),
 	}
-	motion.spotX = ui.Spring(motion.pointerNormX.Get, ui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0, Precision: 0.0005})
-	motion.spotY = ui.Spring(motion.pointerNormY.Get, ui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0, Precision: 0.0005})
-	motion.spotStrength = ui.Spring(func() float32 {
-		if motion.pointerActive.Get() {
-			return 1
-		}
-		return 0
-	}, ui.SpringOptions{Duration: 420 * time.Millisecond, Bounce: 0, Precision: 0.002})
-	motion.ambientPulse = ui.Loop(9*time.Second, ui.Bounce(ui.EaseInOut))
 
-	var root ui.Element
-	root = ui.ZStack().Style(
+	ui.ZStack().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(loginBgColor),
 		s.Overflow(s.Clip),
-	).OnPointerMove(func(x, y float32) {
-		bounds := root.LayoutBounds()
-		if bounds.W <= 0 || bounds.H <= 0 {
-			return
-		}
-		motion.pointerNormX.Set(clampFloat32(x/bounds.W, 0, 1))
-		motion.pointerNormY.Set(clampFloat32(y/bounds.H, 0, 1))
-		motion.pointerActive.Set(true)
-	}).OnHover(func(in bool) {
-		if !in {
-			motion.pointerActive.Set(false)
-			motion.pointerNormX.Set(0.50)
-			motion.pointerNormY.Set(0.44)
-		}
-	}).Children(func() {
+	).Children(func() {
 		a.loginAmbientBackdrop(motion)
 		a.loginForegroundLayout()
 		a.loginFloatingStatusBadge()
@@ -242,15 +210,6 @@ func (a *App) loginAmbientBackdrop(motion *loginBackdropMotion) {
 			s.Scale(1.08),
 			s.Blur(0.55),
 			s.Opacity(0.95),
-			ui.LivePose(func() s.Transform {
-				if a.reducedMotion.Get() == ReducedMotionOn {
-					return s.Transform{}
-				}
-				weight := float32(0.30) + 0.70*motion.spotStrength.Get()
-				dx := (motion.spotX.Get() - 0.50) * -26 * weight
-				dy := (motion.spotY.Get() - 0.44) * -16 * weight
-				return s.Transform{X: dx, Y: dy}
-			}),
 		).Children(func() {
 			for rowIdx, row := range loginAmbientCardRows {
 				spec := loginAmbientMotionSpecs[rowIdx%len(loginAmbientMotionSpecs)]
@@ -282,7 +241,7 @@ func (a *App) loginAmbientBackdrop(motion *loginBackdropMotion) {
 			}
 		})
 
-		// Interactive spotlight veil + perimeter vignette + mouse-following luminous cone
+		// Static spotlight veil and perimeter vignette
 		var spotlightLayer ui.Element
 		spotlightLayer = ui.Box().Style(
 			s.Position(s.Absolute),
@@ -293,9 +252,6 @@ func (a *App) loginAmbientBackdrop(motion *loginBackdropMotion) {
 			if r.W <= 0 || r.H <= 0 {
 				return
 			}
-			cx := motion.spotX.Peek()
-			cy := motion.spotY.Peek()
-			active := clampFloat32(motion.spotStrength.Peek(), 0, 1)
 			pulse := float32(0)
 			if a.reducedMotion.Peek() != ReducedMotionOn && !p.ReduceMotion() {
 				pulse = clampFloat32(motion.ambientPulse.Peek(), 0, 1)
@@ -309,15 +265,15 @@ func (a *App) loginAmbientBackdrop(motion *loginBackdropMotion) {
 				minDim = r.H
 			}
 
-			// 1. Dynamic spotlight veil: opens up right under the cursor so background cards illuminate cleanly.
+			// 1. Static center veil keeps the foreground readable.
 			veilRadius := maxDim * 0.44
 			p.FillRadialGradient(r, ui.RadialGradient{
-				Center: ui.Point{X: cx, Y: cy},
+				Center: ui.Point{X: 0.50, Y: 0.44},
 				Radius: veilRadius,
 				Stops: []ui.GradientStop{
-					{Color: s.RGBA(9, 9, 13, 0.42-0.36*active), At: 0},
-					{Color: s.RGBA(9, 9, 13, 0.54-0.28*active), At: 0.24},
-					{Color: s.RGBA(9, 9, 13, 0.76-0.06*active), At: 0.56},
+					{Color: s.RGBA(9, 9, 13, 0.42), At: 0},
+					{Color: s.RGBA(9, 9, 13, 0.54), At: 0.24},
+					{Color: s.RGBA(9, 9, 13, 0.76), At: 0.56},
 					{Color: s.RGBA(9, 9, 13, 0.90), At: 1},
 				},
 			}, 0)
@@ -360,35 +316,9 @@ func (a *App) loginAmbientBackdrop(motion *loginBackdropMotion) {
 				},
 			}, 0)
 
-			// 4. Interactive cursor spotlight glow cone (indigo halo + cool-white specular core).
-			if active > 0.005 {
-				p.FillRadialGradient(r, ui.RadialGradient{
-					Center: ui.Point{X: cx, Y: cy},
-					Radius: 360,
-					Oklab:  true,
-					Stops: []ui.GradientStop{
-						{Color: s.RGBA(129, 140, 248, 0.28*active), At: 0},
-						{Color: s.RGBA(99, 102, 241, 0.11*active), At: 0.42},
-						{Color: s.Transparent, At: 1},
-					},
-				}, 0)
-				p.FillRadialGradient(r, ui.RadialGradient{
-					Center: ui.Point{X: cx, Y: cy},
-					Radius: 155,
-					Oklab:  true,
-					Stops: []ui.GradientStop{
-						{Color: s.RGBA(255, 255, 255, 0.16*active), At: 0},
-						{Color: s.RGBA(199, 210, 254, 0.06*active), At: 0.48},
-						{Color: s.Transparent, At: 1},
-					},
-				}, 0)
-			}
 		})
 
 		ui.Effect(func() {
-			_ = motion.spotX.Get()
-			_ = motion.spotY.Get()
-			_ = motion.spotStrength.Get()
 			_ = motion.ambientPulse.Get()
 			_ = a.reducedMotion.Get()
 			spotlightLayer.Repaint()
@@ -526,7 +456,7 @@ func (a *App) loginTopHeaderBar() {
 					s.Height(6),
 					s.Radius(3),
 					s.Dynamic(func() s.Attr {
-						if a.ServiceAvailable() {
+						if a.ServiceAvailable() && a.serviceStatus.Get() != "网络已断开" {
 							return s.Background(loginStatusOnlineDot)
 						}
 						return s.Background(loginStatusOfflineDot)
@@ -841,7 +771,18 @@ func (a *App) loginFloatingStatusBadge() {
 			s.Align(s.Center),
 			s.Justify(s.Center),
 		).Children(func() {
-			studioIcon("cloud").Style(s.Width(15), s.Height(15), s.TextColor(s.RGBA(255, 255, 255, 0.68)))
+			ui.Box().Style(
+				s.Width(9),
+				s.Height(9),
+				s.Radius(5),
+				s.Dynamic(func() s.Attr {
+					dotColor := loginStatusOfflineDot
+					if a.ServiceAvailable() && a.serviceStatus.Get() != "网络已断开" {
+						dotColor = loginStatusOnlineDot
+					}
+					return s.Of(s.Background(dotColor), s.Shadow([]s.BoxShadow{{Blur: 8, Color: dotColor}}))
+				}),
+			)
 		})
 		ui.Column().Style(s.Gap(1)).Children(func() {
 			ui.Text(a.serviceStatus).Style(
@@ -850,7 +791,7 @@ func (a *App) loginFloatingStatusBadge() {
 				s.TextColor(loginTextPrimary),
 				s.SingleLine(true),
 			)
-			ui.Text(AppDisplayName+" · 授权连接就绪").Style(
+			ui.Text(AppDisplayName).Style(
 				s.FontSize(11),
 				s.FontWeight(s.Medium),
 				s.TextColor(loginTextMuted),
@@ -1454,12 +1395,7 @@ func (a *App) applyFeishuLoginResult(res FeishuLoginResult, fromPhoneDialog bool
 		a.closeFeishuPhoneDialog()
 		a.loginError.Set("")
 		a.password.Set("")
-		a.account.Set(res.Account)
-		a.signedIn.Set(true)
-		a.resetPageHistory(PageMaterials)
-		a.refreshAuthorizedCatalog()
-		a.refreshMaterialTags()
-		a.startMaterialSearch()
+		a.beginSession(res.Account)
 		return
 	}
 	msg := strings.TrimSpace(res.Message)

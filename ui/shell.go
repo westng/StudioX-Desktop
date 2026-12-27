@@ -90,6 +90,12 @@ func (a *App) workspaceMainColumn(page Page, previewOpen bool) {
 			a.canvasTopDragBand()
 		})
 		ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Height(0), s.MinWidth(0)).Children(func() {
+			ui.Show(func() bool { return a.dragNotice.Get() != "" }, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(6, 14), s.Align(s.Center), s.Background(shellCardBg)).Children(func() {
+					ui.Text(a.dragNotice).Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Text))
+					ui.Button("关闭提示").OnClick(func() { a.dragNotice.Set("") })
+				})
+			})
 			if page == PageUploadVideos {
 				a.videoUploadPage()
 				return
@@ -126,7 +132,6 @@ func (a *App) mainSidebar() {
 					s.FontWeight(s.Medium),
 					s.TextColor(s.Palette.TextMuted),
 				)
-				a.sidebarWorkspaceStatusRow()
 				ui.Text(a.globalError).Style(
 					s.Padding(6, 10),
 					s.FontSize(11),
@@ -407,7 +412,7 @@ func (a *App) navButton(label, iconName string, page Page) {
 	})
 }
 
-func (a *App) sidebarWorkspaceStatusRow() {
+func (a *App) sidebarServiceStatusRow() {
 	ui.ButtonBase().Label("刷新授权目录").Style(
 		s.Width(s.Fill),
 		s.Padding(7, 10),
@@ -419,12 +424,23 @@ func (a *App) sidebarWorkspaceStatusRow() {
 	).Disabled(func() bool {
 		return !a.ServiceAvailable() || a.catalogBusy.Get()
 	}).Children(func() {
-		studioIcon("cloud").Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.TextMuted))
+		ui.Box().Style(
+			s.Width(9),
+			s.Height(9),
+			s.Radius(5),
+			s.NoShrink(true),
+			s.Dynamic(func() s.Attr {
+				if a.serviceStatus.Get() == "服务已连接" {
+					return s.Background(loginStatusOnlineDot)
+				}
+				return s.Background(loginStatusOfflineDot)
+			}),
+		)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(a.serviceStatus).Style(s.FontSize(12), s.NoWrap(true))
 			ui.Text(a.catalogStatus).Style(s.FontSize(11), s.NoWrap(true), s.Dynamic(func() s.Attr {
 				status := a.catalogStatus.Get()
-				if status != "授权目录尚未刷新" && !strings.HasPrefix(status, "授权目录已更新") {
+				if !a.catalogBusy.Get() && status != mountUnavailableText && status != "授权目录尚未刷新" && !strings.HasPrefix(status, "授权目录已更新") {
 					return s.TextColor(s.Palette.Danger)
 				}
 				return s.TextColor(s.Palette.TextMuted)
@@ -435,6 +451,7 @@ func (a *App) sidebarWorkspaceStatusRow() {
 
 func (a *App) sidebarAccountFooter() {
 	ui.Column().Style(s.Width(s.Fill), s.Padding(6, 8, 10, 8), s.NoShrink(true)).Children(func() {
+		a.sidebarServiceStatusRow()
 		profile := ui.ButtonBase().Label("账户与设置").Style(
 			s.Width(s.Fill),
 			s.Height(36),
@@ -494,7 +511,7 @@ func (a *App) sidebarAccountFooter() {
 					})
 					ui.Text(a.catalogStatus).Style(s.FontSize(11), s.TextColor(s.Palette.Danger)).Hidden(func() bool {
 						status := a.catalogStatus.Get()
-						return status == "授权目录尚未刷新" || strings.HasPrefix(status, "授权目录已更新")
+						return status == mountUnavailableText || status == "授权目录尚未刷新" || strings.HasPrefix(status, "授权目录已更新")
 					})
 				})
 				a.profileMenuItem("我的合集", "folder", "", true, func() {
@@ -577,7 +594,9 @@ func (a *App) materialsPage() {
 	container := ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Position(s.Relative), s.Background(shellCanvasBg))
 	paneSize := container.Size()
 	container.Children(func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		scroll := ui.ScrollView().TrackScroll(a.materialsScroll).Style(s.Width(s.Fill), s.Height(s.Fill))
+		a.bindMaterialScroll(scroll)
+		scroll.Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),
@@ -603,37 +622,12 @@ func (a *App) materialsPage() {
 				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(1440), s.Gap(18)).Children(func() {
 					a.materialsToolbar(paneSize)
 					a.materialTagFilters(paneSize)
-					ui.Dynamic(func() {
-						if a.materialsError.Get() != "" {
-							a.materialsLoadError()
-							return
-						}
-						items := a.visibleMaterials()
-						if len(items) == 0 {
-							a.materialsEmptyState()
-						} else {
-							a.mediaCardList(items, mediaCardListOptions{
-								Layout:           a.materialsLayout.Get(),
-								Selectable:       true,
-								ShowStatusBadges: true,
-								ShowPlayOverlay:  true,
-								FixedAspectRatio: true,
-								MaxWidth:         1440,
-								PosterBudget:     defaultMaterialsPosterBudget,
-								OnOpen: func(entry mediaCardItem) {
-									a.openMaterialPreview(entry.Material)
-								},
-								IsSelected: func(id string) bool {
-									return hasSelectedTagID(a.selectedMaterialIDs.Get(), id)
-								},
-								OnToggleSelect: a.toggleMaterialSelection,
-							})
-						}
-						a.materialsPageControls()
-					})
+					a.materialResults()
+					a.materialsFooter()
 				})
 			})
 		})
+		a.materialsRefreshNotice()
 		a.materialSelectionToolbar()
 	})
 }
@@ -1278,7 +1272,7 @@ func (a *App) visibleMaterials() []mediaCardItem {
 	if snapshot == nil {
 		return nil
 	}
-	return buildMediaCardItemsFromMaterials(snapshot.Items, defaultMaterialsPosterBudget)
+	return buildMediaCardItemsFromMaterials(snapshot.Items, 0)
 }
 
 func (a *App) materialsEmptyState() {
@@ -1373,8 +1367,8 @@ func (a *App) materialSelectionToolbar() {
 			if len(selectedIDs) == 0 {
 				return
 			}
-			visible := a.visibleMaterials()
-			allSelected := len(visible) > 0 && len(selectedIDs) >= len(visible)
+			snapshot := a.materialsItems.Get()
+			allSelected := snapshot != nil && len(snapshot.Items) > 0 && len(selectedIDs) >= len(snapshot.Items)
 			multiSelected := len(selectedIDs) > 1
 			downloadAriaLabel := "下载所选素材"
 			downloadButtonText := "下载"
@@ -1422,7 +1416,7 @@ func (a *App) materialSelectionToolbar() {
 					ui.Text(downloadButtonText).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(shellPrimaryPillText), s.NoWrap(true))
 				}).OnClick(a.downloadSelectedMaterials)
 
-				selectToggleLabel := "全选本页"
+				selectToggleLabel := "全选已加载素材"
 				if allSelected {
 					selectToggleLabel = "取消全选"
 				}
@@ -1485,9 +1479,12 @@ func (a *App) materialSelectionToolbar() {
 				).Children(func() {
 					studioIcon("more").Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.TextMuted))
 				}).PopoverMenuButton(func(menu *ui.Menu) {
+					if _, ok := a.service.(collectionCreator); ok {
+						menu.Item("新建合集").OnClick(a.showCollectionForm)
+					}
 					menu.Item("预览首项素材").OnClick(a.previewFirstSelectedMaterial)
-					menu.Item("全选当前页").OnClick(a.selectAllVisibleMaterials)
-					menu.Item("反选当前页").OnClick(a.invertVisibleMaterialSelection)
+					menu.Item("全选已加载素材").OnClick(a.selectAllVisibleMaterials)
+					menu.Item("反选已加载素材").OnClick(a.invertVisibleMaterialSelection)
 					menu.Item("刷新素材列表").OnClick(func() {
 						a.refreshMaterialTags()
 						a.startMaterialSearch()
@@ -1978,7 +1975,12 @@ func (a *App) materialPreviewStage(item Material, kind string, paneSize ui.Reade
 			if a.previewLoading.Get() {
 				ui.Column().Style(s.Width(s.Fill), videoHeightAttr, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
 					studioIcon(fileIconForKind(kind)).Style(s.Width(30), s.Height(30), s.TextColor(s.Palette.Accent))
-					ui.Text("正在加载预览…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text(func() string {
+						if note := a.previewNote.Get(); note != "" {
+							return note
+						}
+						return "正在加载预览…"
+					}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 				return
 			}
@@ -2042,23 +2044,14 @@ func (a *App) materialPreviewPlayerControls(player *ui.VideoPlayer, paneSize ui.
 	scrubbing := ui.NewSignal(false)
 	muted := ui.NewSignal(player.Muted())
 
-	ui.Effect(func() {
-		if scrubbing.Peek() {
-			return
+	ui.Watch(func() float64 {
+		if dur := player.Duration(); dur > 0 {
+			return min(1, max(0, float64(player.Position())/float64(dur)))
 		}
-		pos := player.Position()
-		dur := player.Duration()
-		if dur > 0 {
-			ratio := float64(pos) / float64(dur)
-			if ratio < 0 {
-				ratio = 0
-			}
-			if ratio > 1 {
-				ratio = 1
-			}
+		return 0
+	}, func(ratio, _ float64) {
+		if !scrubbing.Peek() {
 			progress.Set(ratio)
-		} else {
-			progress.Set(0)
 		}
 	})
 
@@ -2216,36 +2209,120 @@ func formatMediaDuration(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d", minutes, seconds)
 }
 
-func (a *App) materialsPageControls() {
-	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Justify(s.End), s.PaddingTop(12)).Children(func() {
-		ui.Text(func() string {
-			return fmt.Sprintf("第 %d / %d 页 · 共 %d 项", a.materialsPageNumber.Get(), a.materialPageCount(), a.materialsTotal.Get())
-		}).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
-		ui.ButtonBase().Label("上一页").Style(
-			s.Height(30),
-			s.Padding(0, 12),
-			s.Radius(8),
-			s.Background(s.Transparent),
-			s.BorderWidth(1),
-			s.BorderColor(shellInputBorder),
-			s.Hover(s.Background(shellCanvasHover)),
-		).Disabled(func() bool {
-			return !a.ServiceAvailable() || a.materialsPageNumber.Get() <= 1
-		}).Children(func() {
-			ui.Text("上一页").Style(s.FontSize(12))
-		}).OnClick(func() { a.showMaterialPage(-1) })
-		ui.ButtonBase().Label("下一页").Style(
-			s.Height(30),
-			s.Padding(0, 12),
-			s.Radius(8),
-			s.Background(s.Transparent),
-			s.BorderWidth(1),
-			s.BorderColor(shellInputBorder),
-			s.Hover(s.Background(shellCanvasHover)),
-		).Disabled(func() bool {
-			return !a.ServiceAvailable() || a.materialsPageNumber.Get() >= a.materialPageCount()
-		}).Children(func() {
-			ui.Text("下一页").Style(s.FontSize(12))
-		}).OnClick(func() { a.showMaterialPage(1) })
+func (a *App) materialResults() {
+	ui.DynamicOn(func() uint64 {
+		if snapshot := a.materialsItems.Get(); snapshot != nil {
+			return snapshot.SearchSequence
+		}
+		return 0
+	}, func(_ uint64) {
+		ui.Show(a.materialsEmpty, func() {
+			ui.Dynamic(func() {
+				if a.materialsError.Get() != "" && a.searchRequest.Get().Page == 1 {
+					a.materialsLoadError()
+				} else if !a.materialsLoading.Get() && !a.hasMoreMaterials() {
+					a.materialsEmptyState()
+				}
+			})
+		}, func() {
+			ui.DynamicOn(a.materialsLayout.Get, func(layout string) {
+				a.mediaCardList(a.visibleMaterials, mediaCardListOptions{
+					Layout:           layout,
+					Selectable:       true,
+					ShowStatusBadges: true,
+					ShowPlayOverlay:  true,
+					FixedAspectRatio: true,
+					MaxWidth:         1440,
+					OnOpen: func(entry mediaCardItem) {
+						a.openMaterialPreview(entry.Material)
+					},
+					IsSelected: func(id string) bool {
+						return hasSelectedTagID(a.selectedMaterialIDs.Get(), id)
+					},
+					OnToggleSelect: a.toggleMaterialSelection,
+					OnDrag:         a.materialDragData,
+				})
+			})
+		})
+	})
+}
+
+func (a *App) bindMaterialScroll(scroll ui.Element) {
+	// Desktop wheels and trackpads send scroll deltas even at the top edge.
+	var distance float32
+	var lastPull time.Time
+	var triggered bool
+	scroll.OnScroll(func(event ui.ScrollEvent) bool {
+		if event.Momentum || event.Mods != 0 || max(event.DX, -event.DX) >= max(event.DY, -event.DY) {
+			return false
+		}
+		if event.DY > 0 || a.materialsScroll.Y() > 0 {
+			distance = 0
+			triggered = false
+			if event.DY > 0 && a.materialsScroll.Y() >= a.materialsScroll.MaxY() && a.materialsError.Peek() != "" {
+				a.loadMoreMaterials()
+			}
+			return false
+		}
+		now := ui.Current().Now()
+		if now.Sub(lastPull) > 350*time.Millisecond {
+			distance = 0
+			triggered = false
+		}
+		lastPull = now
+		distance -= event.DY
+		if distance >= 72 && !triggered {
+			triggered = true
+			a.refreshMaterials()
+		}
+		return true
+	})
+}
+
+func (a *App) materialsRefreshNotice() {
+	ui.Dynamic(func() {
+		message := ""
+		if a.materialsRefreshing.Get() {
+			message = "正在刷新…"
+		} else if !a.materialsEmpty.Get() && a.searchRequest.Get().Page == 1 && a.materialsError.Get() != "" {
+			message = "刷新失败，下拉重试"
+		}
+		if message != "" {
+			ui.Row().IgnoreInput(true).Style(s.Position(s.Absolute), s.Top(8), s.Width(s.Fill), s.Justify(s.Center), s.ZIndex(12)).Children(func() {
+				ui.Text(message).Style(s.Padding(6, 12), s.Radius(14), s.Background(shellPopoverBg), s.FontSize(12), s.TextColor(s.Palette.Text))
+			})
+		}
+	})
+}
+
+func (a *App) materialsFooter() {
+	ui.Dynamic(func() {
+		loading := a.materialsLoading.Get()
+		errorText := a.materialsError.Get()
+		empty := a.materialsEmpty.Get()
+		more := a.hasMoreMaterials()
+		message := ""
+		switch {
+		case loading && (empty || a.searchRequest.Get().Page > 1):
+			message = "正在加载…"
+		case errorText != "" && a.searchRequest.Get().Page > 1:
+			message = "加载失败，上滑重试"
+		case more:
+			message = "上滑加载更多"
+		case !empty && !loading:
+			message = "已全部加载"
+		default:
+			return
+		}
+		footer := ui.Text(message).Style(s.Width(s.Fill), s.TextAlign(s.Center), s.TextColor(s.Palette.TextMuted), s.FontSize(12))
+		if more && !loading && errorText == "" {
+			// A fresh marker checks the new layout, including batches shorter than the viewport.
+			visible := footer.InView(ui.InViewOptions{})
+			ui.Watch(visible.Get, func(inView, _ bool) {
+				if inView {
+					a.loadMoreMaterials()
+				}
+			})
+		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -16,6 +17,10 @@ const maxPreviewImageBytes = 10 << 20
 // in-app preview playback (images, videos, audio, posters). Unlike editing
 // mount tickets, preview tickets explicitly permit proxy preview streams.
 func (c *Client) IssuePreviewTicket(ctx context.Context, materialID, purpose string) (MediaTicket, error) {
+	return c.issuePreviewTicket(ctx, materialID, purpose, "auto")
+}
+
+func (c *Client) issuePreviewTicket(ctx context.Context, materialID, purpose, route string) (MediaTicket, error) {
 	if purpose != "preview" && purpose != "poster" && purpose != "audio" {
 		return MediaTicket{}, &Error{Code: ErrorInvalidRequest, Message: "unsupported material preview purpose"}
 	}
@@ -34,7 +39,7 @@ func (c *Client) IssuePreviewTicket(ctx context.Context, materialID, purpose str
 		Purpose:         purpose,
 		BusinessType:    "material",
 		ID:              numericID,
-		RoutePreference: "auto",
+		RoutePreference: route,
 	}
 	var envelope json.RawMessage
 	if err := c.doJSON(ctx, http.MethodPost, "admin/video-collab/network/media-ticket", body, true, &envelope); err != nil {
@@ -66,54 +71,81 @@ func (c *Client) FetchPreviewImage(ctx context.Context, materialID, purpose stri
 		return nil, invalidResponse("material preview URL is invalid", nil)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ticket.ReadURI.String(), nil)
+	return c.fetchImage(ctx, ticket.ReadURI, maxPreviewImageBytes)
+}
+
+var publicPosterPath = regexp.MustCompile("/api/v1/public/posters/[^/]+/([a-f0-9]{2})/([a-f0-9]{64})[.]jpg$")
+
+// FetchPublicPoster accepts the public derivative URL returned by Cloud only.
+func (c *Client) FetchPublicPoster(ctx context.Context, raw string) ([]byte, error) {
+	target, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
+		return nil, invalidResponse("invalid public poster address", nil)
+	}
+	parts := publicPosterPath.FindStringSubmatch(target.Path)
+	if parts == nil || !strings.HasPrefix(parts[2], parts[1]) || strings.Contains(target.Path, "/../") {
+		return nil, invalidResponse("invalid public poster path", nil)
+	}
+	return c.fetchImage(ctx, target, maxPreviewImageBytes)
+}
+
+func (c *Client) fetchImage(ctx context.Context, target *url.URL, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, &Error{Code: ErrorInvalidResponse, Message: "material preview request is invalid"}
 	}
 	previewClient := *c.httpClient
+	previewClient.Jar = nil
 	previewClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	response, err := previewClient.Do(req)
 	if err != nil {
-		return nil, &Error{Code: ErrorTransport, Message: "material preview request failed", Cause: err}
+		return nil, &Error{Code: ErrorTransport, Message: "material preview request failed"}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return nil, &Error{Code: ErrorPreviewUnavailable, Status: response.StatusCode, Message: "material preview is unavailable"}
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]))
-	if !strings.HasPrefix(contentType, "image/") {
+	if contentType != "application/octet-stream" && !strings.HasPrefix(contentType, "image/") {
 		return nil, invalidResponse("material preview response is not an image", nil)
 	}
-	if response.ContentLength > maxPreviewImageBytes {
+	if response.ContentLength > limit {
 		return nil, invalidResponse("material preview exceeds the size limit", nil)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxPreviewImageBytes+1))
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		clear(data)
 		return nil, &Error{Code: ErrorTransport, Message: "material preview could not be read", Cause: err}
 	}
-	if len(data) == 0 || len(data) > maxPreviewImageBytes {
+	if len(data) == 0 || int64(len(data)) > limit {
 		clear(data)
 		return nil, invalidResponse("material preview has an invalid size", nil)
+	}
+	// FileRef responses can carry JPEG or other media as generic binary.
+	if contentType == "application/octet-stream" && !strings.HasPrefix(http.DetectContentType(data), "image/") {
+		clear(data)
+		return nil, invalidResponse("material preview response is not an image", nil)
 	}
 	return data, nil
 }
 
 func parsePreviewTicket(data json.RawMessage, allowHTTP bool) (MediaTicket, error) {
 	var raw struct {
-		URL            string `json:"url"`
-		ExpiresAt      int64  `json:"expires_at"`
-		Status         string `json:"status"`
-		IsProxyPreview bool   `json:"is_proxy_preview"`
+		URL               string `json:"url"`
+		ExpiresAt         int64  `json:"expires_at"`
+		Status            string `json:"status"`
+		MIMEType          string `json:"mime_type"`
+		RetryAfterSeconds int    `json:"retry_after_seconds"`
+		IsProxyPreview    bool   `json:"is_proxy_preview"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return MediaTicket{}, invalidResponse("media preview ticket data has an invalid shape", err)
 	}
 	status := strings.ToLower(strings.TrimSpace(raw.Status))
 	if status == "preview_preparing" || status == "preparing" {
-		return MediaTicket{}, &Error{Code: ErrorPreviewPreparing, Message: "media preview is still preparing"}
+		return MediaTicket{}, &Error{Code: ErrorPreviewPreparing, RetryAfterSeconds: raw.RetryAfterSeconds, Message: "media preview is still preparing"}
 	}
 	if status == "preview_unavailable" || status == "unavailable" {
 		return MediaTicket{}, &Error{Code: ErrorPreviewUnavailable, Message: "media preview is unavailable"}
@@ -127,6 +159,7 @@ func parsePreviewTicket(data json.RawMessage, allowHTTP bool) (MediaTicket, erro
 		return MediaTicket{}, invalidResponse("media preview ticket is missing expiry", nil)
 	}
 	return MediaTicket{
+		MIMEType:       strings.ToLower(strings.TrimSpace(raw.MIMEType)),
 		ReadURI:        parsed,
 		ExpiresAt:      raw.ExpiresAt,
 		Status:         status,

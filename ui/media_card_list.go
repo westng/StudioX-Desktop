@@ -9,14 +9,12 @@ import (
 	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+	_ "golang.org/x/image/webp"
 )
 
-const (
-	defaultMaterialsPosterBudget  = 50
-	defaultCollectionPosterBudget = 50
-	maxCardVisibleTags            = 2
-)
+const maxCardVisibleTags = 2
 
 type mediaCardItem struct {
 	Key        string
@@ -35,11 +33,11 @@ type mediaCardListOptions struct {
 	FixedAspectRatio bool
 	MaxWidth         float32
 	FallbackReserved float32
-	PosterBudget     int
 	OnOpen           func(item mediaCardItem)
 	OnDownload       func(item mediaCardItem)
 	IsSelected       func(materialID string) bool
 	OnToggleSelect   func(materialID string)
+	OnDrag           func(item mediaCardItem) transfer.Data
 }
 
 type mediaCardGridLayout struct {
@@ -97,7 +95,8 @@ func buildMediaCardItemsFromCollection(items []CollectionItem, posterBudget int)
 	return result
 }
 
-func (a *App) mediaCardList(items []mediaCardItem, opts mediaCardListOptions) {
+func (a *App) mediaCardList(source func() []mediaCardItem, opts mediaCardListOptions) {
+	items := ui.NewMemoFunc(source, nil)
 	if opts.Layout == "list" {
 		a.mediaCardListRows(items, opts)
 		return
@@ -105,7 +104,22 @@ func (a *App) mediaCardList(items []mediaCardItem, opts mediaCardListOptions) {
 	a.mediaCardGrid(items, opts)
 }
 
-func (a *App) mediaCardGrid(items []mediaCardItem, opts mediaCardListOptions) {
+// A search result only grows until a new search mounts a fresh list. Key by
+// index so the poster callbacks in Material don't recreate existing cards.
+func forMediaCards(items ui.Reader[[]mediaCardItem], column, columns int, render func(int, mediaCardItem)) {
+	ui.For(func() []int {
+		count := len(items.Get())
+		indices := make([]int, 0, count/columns+1)
+		for i := column; i < count; i += columns {
+			indices = append(indices, i)
+		}
+		return indices
+	}, func(i int) int { return i }, func(i int) {
+		render(i, items.Peek()[i])
+	})
+}
+
+func (a *App) mediaCardGrid(items ui.Reader[[]mediaCardItem], opts mediaCardListOptions) {
 	windowSize := ui.Current().Size()
 	gridStyle := []s.Attr{s.Width(s.Fill), s.Align(s.Stretch)}
 	if opts.MaxWidth > 0 {
@@ -148,16 +162,10 @@ func (a *App) mediaCardGrid(items []mediaCardItem, opts mediaCardListOptions) {
 			if layout.Compact {
 				gridGap = 12
 			}
-			columns := make([][]mediaCardItem, layout.Columns)
-			for index, entry := range items {
-				column := index % layout.Columns
-				columns[column] = append(columns[column], entry)
-			}
 			ui.Row().Style(s.Width(s.Fill), s.Gap(gridGap), s.Align(s.Start)).Children(func() {
-				for _, columnItems := range columns {
-					entries := columnItems
+				for column := range layout.Columns {
 					ui.Column().Style(s.Grow(1), s.Width(0), s.MinWidth(0), s.Gap(gridGap)).Children(func() {
-						ui.For(entries, func(entry mediaCardItem) string { return entry.Key }, func(entry mediaCardItem) {
+						forMediaCards(items, column, layout.Columns, func(_ int, entry mediaCardItem) {
 							a.mediaCard(entry, opts)
 						})
 					})
@@ -172,44 +180,46 @@ func (a *App) mediaCard(entry mediaCardItem, opts mediaCardListOptions) {
 	a.mediaUnifiedCard(entry, kind, opts)
 }
 
-func (a *App) loadMediaPosterSignal(entry mediaCardItem, kind string, posterBudget int) *ui.Signal[*ui.Bitmap] {
+func (a *App) loadMediaPosterSignal(box ui.Element, entry mediaCardItem, kind string) *ui.Signal[*ui.Bitmap] {
 	if entry.Missing || (kind != "image" && kind != "video") || entry.Position < 0 {
-		return nil
-	}
-	if posterBudget > 0 && entry.Position >= posterBudget {
 		return nil
 	}
 	materialID := strings.TrimSpace(entry.Material.ID)
 	if materialID == "" {
 		return nil
 	}
+	load := entry.Material.LoadPoster
+	if load == nil {
+		load = func(ctx context.Context) ([]byte, error) { return a.service.LoadMaterialPoster(ctx, materialID) }
+	}
 	preview := ui.NewSignal[*ui.Bitmap](nil)
-	poster := ui.NewAsync(func() materialPosterRequest {
-		return materialPosterRequest{MaterialID: materialID, CatalogRevision: a.catalogAttempt.Get()}
-	}, func(ctx context.Context, request materialPosterRequest) (materialPosterOutcome, error) {
-		if !a.ServiceAvailable() {
-			return materialPosterOutcome{MaterialID: materialID}, nil
+	visible := box.InView(ui.InViewOptions{Margin: s.Pad(320)})
+	ui.Watch(func() uint64 {
+		if visible.Get() {
+			return a.mediaRevision.Get()
 		}
-		if existing := preview.Peek(); existing != nil {
-			return materialPosterOutcome{MaterialID: materialID, Bitmap: existing}, nil
-		}
-		data, err := a.service.LoadMaterialPoster(ctx, request.MaterialID)
-		if err != nil || len(data) == 0 {
-			clear(data)
-			return materialPosterOutcome{MaterialID: request.MaterialID}, nil
-		}
-		bitmap, err := ui.DecodeBitmapScaled(data, 720)
-		clear(data)
-		if err != nil {
-			return materialPosterOutcome{MaterialID: request.MaterialID}, nil
-		}
-		return materialPosterOutcome{MaterialID: request.MaterialID, Bitmap: bitmap}, nil
-	})
-	ui.Watch(func() materialPosterOutcome { return poster.Get() }, func(result, _ materialPosterOutcome) {
-		if result.MaterialID != materialID || result.Bitmap == nil {
+		return 0
+	}, func(revision, _ uint64) {
+		if revision == 0 {
+			preview.Set(nil)
 			return
 		}
-		preview.Set(result.Bitmap)
+		poster := ui.NewAsync[bool](nil, func(ctx context.Context, _ bool) (*ui.Bitmap, error) {
+			if !a.ServiceAvailable() {
+				return nil, nil
+			}
+			data, err := load(ctx)
+			defer clear(data)
+			if err != nil || len(data) == 0 || ctx.Err() != nil {
+				return nil, nil
+			}
+			bitmap, err := ui.DecodeBitmapScaled(data, 720)
+			if err != nil {
+				return nil, nil
+			}
+			return bitmap, nil
+		})
+		ui.Watch(poster.Get, func(bitmap, _ *ui.Bitmap) { preview.Set(bitmap) })
 	})
 	return preview
 }
@@ -217,11 +227,8 @@ func (a *App) loadMediaPosterSignal(entry mediaCardItem, kind string, posterBudg
 func (a *App) mediaUnifiedCard(entry mediaCardItem, kind string, opts mediaCardListOptions) {
 	item := entry.Material
 	isVisual := kind == "image" || kind == "video"
-	var preview *ui.Signal[*ui.Bitmap]
-	if isVisual {
-		preview = a.loadMediaPosterSignal(entry, kind, opts.PosterBudget)
-	}
 	hovered := ui.NewSignal(false)
+	video := a.hoverVideo(entry, kind, hovered)
 	card := ui.Column().Label("预览素材："+materialName(item)).Style(
 		s.Width(s.Fill),
 		s.MinWidth(0),
@@ -256,6 +263,9 @@ func (a *App) mediaUnifiedCard(entry mediaCardItem, kind string, opts mediaCardL
 			opts.OnOpen(entry)
 		})
 	}
+	if !entry.Missing && opts.OnDrag != nil {
+		card = card.DragDataFrom(func() transfer.Data { return opts.OnDrag(entry) }, transfer.DragOptions{Operations: transfer.Copy})
+	}
 	card.Children(func() {
 		previewBox := ui.Box().Style(
 			s.Width(s.Fill),
@@ -268,8 +278,13 @@ func (a *App) mediaUnifiedCard(entry mediaCardItem, kind string, opts mediaCardL
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(shellHairline),
 		)
+		preview := a.loadMediaPosterSignal(previewBox, entry, kind)
 		previewBox.Children(func() {
 			ui.Dynamic(func() {
+				if video != nil && video.Get() != nil {
+					ui.Video(video.Get()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+					return
+				}
 				if preview != nil && preview.Get() != nil {
 					ui.Image(func() ui.ImageSource { return preview.Get() }).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
 					return
@@ -295,7 +310,7 @@ func (a *App) mediaUnifiedCard(entry mediaCardItem, kind string, opts mediaCardL
 						}
 						return s.Background(s.RGBA(0, 0, 0, 0.44))
 					}),
-				).Children(func() {
+				).Hidden(func() bool { return video != nil && video.Get() != nil }).Children(func() {
 					studioIcon("play").Style(s.Width(14), s.Height(14), s.TextColor(s.Hex("#ffffff")))
 				})
 			}
@@ -509,7 +524,7 @@ func (a *App) mediaCardSelectBadge(item Material, hovered *ui.Signal[bool], isSe
 	})
 }
 
-func (a *App) mediaCardListRows(items []mediaCardItem, opts mediaCardListOptions) {
+func (a *App) mediaCardListRows(items ui.Reader[[]mediaCardItem], opts mediaCardListOptions) {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Radius(12),
@@ -518,13 +533,12 @@ func (a *App) mediaCardListRows(items []mediaCardItem, opts mediaCardListOptions
 		s.BorderWidth(1),
 		s.BorderColor(shellCardBorder),
 	).Children(func() {
-		for index, entry := range items {
-			current := entry
+		forMediaCards(items, 0, 1, func(index int, entry mediaCardItem) {
 			if index > 0 {
 				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(shellHairline))
 			}
-			a.mediaListRow(current, opts)
-		}
+			a.mediaListRow(entry, opts)
+		})
 	})
 }
 
@@ -562,6 +576,9 @@ func (a *App) mediaListRow(entry mediaCardItem, opts mediaCardListOptions) {
 		row.OnClick(func() {
 			opts.OnOpen(entry)
 		})
+	}
+	if !entry.Missing && opts.OnDrag != nil {
+		row.DragDataFrom(func() transfer.Data { return opts.OnDrag(entry) }, transfer.DragOptions{Operations: transfer.Copy})
 	}
 	row.Children(func() {
 		if opts.Selectable && opts.IsSelected != nil && opts.OnToggleSelect != nil {
@@ -745,8 +762,8 @@ func (a *App) mediaListRow(entry mediaCardItem, opts mediaCardListOptions) {
 }
 
 func (a *App) mediaListRowThumbnail(entry mediaCardItem, kind string, opts mediaCardListOptions, hovered *ui.Signal[bool]) {
-	preview := a.loadMediaPosterSignal(entry, kind, opts.PosterBudget)
-	ui.Box().Style(
+	video := a.hoverVideo(entry, kind, hovered)
+	box := ui.Box().Style(
 		s.Width(92),
 		s.Height(52),
 		s.NoShrink(true),
@@ -758,8 +775,14 @@ func (a *App) mediaListRowThumbnail(entry mediaCardItem, kind string, opts media
 		s.Background(shellCardHeaderBg),
 		s.BorderWidth(1),
 		s.BorderColor(shellCardBorder),
-	).Children(func() {
+	)
+	preview := a.loadMediaPosterSignal(box, entry, kind)
+	box.Children(func() {
 		ui.Dynamic(func() {
+			if video != nil && video.Get() != nil {
+				ui.Video(video.Get()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+				return
+			}
 			if preview != nil && preview.Get() != nil {
 				ui.Image(func() ui.ImageSource { return preview.Get() }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
 				return
@@ -776,7 +799,7 @@ func (a *App) mediaListRowThumbnail(entry mediaCardItem, kind string, opts media
 				s.Justify(s.Center),
 				s.Background(s.RGBA(0, 0, 0, 0.56)),
 			).Hidden(func() bool {
-				return !hovered.Get()
+				return !hovered.Get() || (video != nil && video.Get() != nil)
 			}).Children(func() {
 				studioIcon("play").Style(s.Width(11), s.Height(11), s.TextColor(s.Hex("#ffffff")))
 			})

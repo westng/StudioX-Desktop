@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -74,6 +75,19 @@ type cacheManager interface {
 	ClearMediaCache(ctx context.Context) (StorageSummary, error)
 }
 
+var (
+	ErrMountBusy        = errors.New("workspace files are in use")
+	ErrDriveOccupied    = errors.New("workspace drive is occupied")
+	ErrMountFailed      = errors.New("authorized media mount operation failed")
+	ErrMountUnavailable = errors.New("workspace mount unavailable")
+	ErrVideoPlayback    = errors.New("could not play video")
+)
+
+type videoFallbackProvider interface {
+	LoadCompatibleVideo(context.Context, string) (MaterialPreview, error)
+	InvalidateVideoPreview(string)
+}
+
 type materialPreviewProvider interface {
 	LoadMaterialPreview(ctx context.Context, materialID, kind string) (MaterialPreview, error)
 }
@@ -81,6 +95,15 @@ type materialPreviewProvider interface {
 type materialDownloader interface {
 	DownloadMaterial(ctx context.Context, materialID, destinationPath string) (MaterialDownloadResult, error)
 	DownloadMaterialsPackage(ctx context.Context, materialIDs []string, destinationPath string) (MaterialDownloadResult, error)
+}
+
+type materialDragPathProvider interface {
+	ResolveMaterialDragPaths(context.Context, []string) (MaterialDragResult, error)
+}
+
+type MaterialDragResult struct {
+	Paths      []string
+	MissingIDs []string
 }
 
 type videoUploader interface {
@@ -105,12 +128,13 @@ type VideoUploadWorkspaceData struct {
 }
 
 type VideoUploadItemSpec struct {
-	QueueID      string
-	LocalPath    string
-	FileName     string
-	RelativePath string
-	SizeBytes    int64
-	TagIDs       []string
+	RegistrationID string
+	QueueID        string
+	LocalPath      string
+	FileName       string
+	RelativePath   string
+	SizeBytes      int64
+	TagIDs         []string
 }
 
 type VideoUploadBatchRequest struct {
@@ -119,25 +143,27 @@ type VideoUploadBatchRequest struct {
 }
 
 type VideoUploadProgress struct {
-	QueueID       string
-	Stage         string
-	UploadedBytes int64
-	TotalBytes    int64
-	ResourceID    int64
-	Error         string
+	RegistrationID string
+	QueueID        string
+	Stage          string
+	UploadedBytes  int64
+	TotalBytes     int64
+	ResourceID     int64
+	Error          string
 }
 
 type videoUploadQueueItem struct {
-	ID            string
-	LocalPath     string
-	FileName      string
-	RelativePath  string
-	SizeBytes     int64
-	TagIDs        []string
-	State         string
-	UploadedBytes int64
-	ResourceID    int64
-	Message       string
+	RegistrationID string
+	ID             string
+	LocalPath      string
+	FileName       string
+	RelativePath   string
+	SizeBytes      int64
+	TagIDs         []string
+	State          string
+	UploadedBytes  int64
+	ResourceID     int64
+	Message        string
 }
 
 type videoUploadWorkspaceSnapshot struct {
@@ -185,6 +211,7 @@ type MaterialQuery struct {
 }
 
 type Material struct {
+	LoadPoster       func(context.Context) ([]byte, error) `json:"-"`
 	ID               string
 	Name             string
 	Category         string
@@ -206,7 +233,8 @@ type MaterialResult struct {
 }
 
 type materialListSnapshot struct {
-	Items []Material
+	SearchSequence uint64
+	Items          []Material
 }
 
 type MaterialTagOption struct {
@@ -241,6 +269,8 @@ type Diagnostics struct {
 }
 
 type MountSummary struct {
+	ActiveHandles     int
+	PendingUnmount    bool
 	Mounted           bool
 	ReadOnly          bool
 	MountLabel        string
@@ -284,6 +314,7 @@ const (
 	settingsAccount settingsSection = iota
 	settingsGeneral
 	settingsAppearance
+	settingsPlayback
 	settingsShortcuts
 	settingsMount
 	settingsStorage
@@ -310,9 +341,11 @@ type signOutOutcome struct {
 }
 
 type catalogOutcome struct {
-	Sequence uint64
-	Count    int
-	Error    string
+	Transient bool
+	Ready     bool
+	Sequence  uint64
+	Count     int
+	Error     string
 }
 
 type SearchRequest struct {
@@ -325,11 +358,11 @@ type SearchRequest struct {
 	OrderBy          string
 	OrderByDirection string
 	Page             int
+	PageSize         int
 }
 
 type materialsOutcome struct {
 	Sequence uint64
-	Text     string
 	Items    *materialListSnapshot
 	Empty    bool
 	Page     int
@@ -344,23 +377,15 @@ type materialTagsOutcome struct {
 	Error    string
 }
 
-type materialPosterOutcome struct {
-	MaterialID string
-	Bitmap     *ui.Bitmap
-}
-
-type materialPosterRequest struct {
-	MaterialID      string
-	CatalogRevision uint64
-}
-
 type materialPreviewRequest struct {
+	Source     bool
 	Sequence   uint64
 	MaterialID string
 	Kind       string
 }
 
 type materialPreviewOutcome struct {
+	PlaybackFailed bool
 	Sequence       uint64
 	MaterialID     string
 	Kind           string
@@ -436,6 +461,7 @@ type videoUploadCreateDirOutcome struct {
 }
 
 type videoUploadPublishOutcome struct {
+	final    *videoUploadFinal
 	Sequence uint64
 	Notice   string
 	Error    string
@@ -511,7 +537,9 @@ type App struct {
 	sortValue             *ui.Signal[string]
 	sortPopoverOpen       *ui.Signal[bool]
 	searchRequest         *ui.Signal[SearchRequest]
-	materialsText         *ui.Signal[string]
+	materialsLoading      *ui.Signal[bool]
+	materialsRefreshing   *ui.Signal[bool]
+	materialsScroll       *ui.ScrollState
 	materialsItems        *ui.Signal[*materialListSnapshot]
 	materialsEmpty        *ui.Signal[bool]
 	materialsError        *ui.Signal[string]
@@ -524,6 +552,7 @@ type App struct {
 	selectedTagIDs        *ui.Signal[string]
 	selectedMaterialIDs   *ui.Signal[string]
 	selectionNotice       *ui.Signal[string]
+	dragNotice            *ui.Signal[string]
 	previewMaterial       *ui.Signal[*Material]
 	previewTabs           *ui.Signal[*materialListSnapshot]
 	previewWidth          *ui.Signal[float32]
@@ -563,6 +592,10 @@ type App struct {
 	videoUploadPickerReq      *ui.Signal[uint64]
 	videoUploadMu             sync.Mutex
 	videoUploadCancel         context.CancelFunc
+	videoUploadRunning        uint64
+	videoUploadStarted        time.Time
+	videoUploadTotal          int64
+	videoUploadTransferred    int64
 	videoUploadNextItemID     uint64
 	videoUploadPendingBatches map[uint64]VideoUploadBatchRequest
 	videoUploadPendingPick    map[uint64]string
@@ -573,10 +606,13 @@ type App struct {
 	pageSize        *ui.Signal[int]
 	catalogRequest  *ui.Signal[uint64]
 	catalogBusy     *ui.Signal[bool]
+	recovery        networkRecovery
+	mediaRevision   *ui.Signal[uint64]
 	catalogStatus   *ui.Signal[string]
-	catalogAttempt  *ui.Signal[uint64]
 
-	collectionsRequest      *ui.Signal[uint64]
+	collectionForm          *collectionCreateForm
+	collectionShare         *collectionShareForm
+	collectionsRequest      *ui.Signal[collectionListRequest]
 	collectionsItems        *ui.Signal[*collectionListSnapshot]
 	collectionsLoading      *ui.Signal[bool]
 	collectionsKeyword      *ui.Signal[string]
@@ -622,6 +658,9 @@ type App struct {
 	translucentSide   *ui.Signal[bool]
 	contrastValue     *ui.Signal[int]
 	contrastSlider    *ui.Signal[float64]
+	hoverAutoplay     *ui.Signal[bool]
+	previewSound      *ui.Signal[bool]
+	hoverLoop         *ui.Signal[bool]
 	pointerCursor     *ui.Signal[bool]
 	advancedOpen      *ui.Signal[bool]
 	appearanceNotice  *ui.Signal[string]
@@ -701,11 +740,13 @@ func NewApp(service ...Service) *App {
 		sortValue:              ui.NewSignal(""),
 		sortPopoverOpen:        ui.NewSignal(false),
 		searchRequest:          ui.NewSignal(SearchRequest{}),
-		materialsText:          ui.NewSignal(""),
+		materialsLoading:       ui.NewSignal(false),
+		materialsRefreshing:    ui.NewSignal(false),
+		materialsScroll:        ui.NewScrollState(),
 		materialsItems:         ui.NewSignal[*materialListSnapshot](nil),
 		materialsEmpty:         ui.NewSignal(true),
 		materialsError:         ui.NewSignal(""),
-		materialsPageNumber:    ui.NewSignal(1),
+		materialsPageNumber:    ui.NewSignal(0),
 		materialsTotal:         ui.NewSignal(0),
 		materialTagsRequest:    ui.NewSignal(uint64(0)),
 		materialTags:           ui.NewSignal[*materialTagGroupsSnapshot](nil),
@@ -714,6 +755,7 @@ func NewApp(service ...Service) *App {
 		selectedTagIDs:         ui.NewSignal(""),
 		selectedMaterialIDs:    ui.NewSignal(""),
 		selectionNotice:        ui.NewSignal(""),
+		dragNotice:             ui.NewSignal(""),
 		previewMaterial:        ui.NewSignal[*Material](nil),
 		previewTabs:            ui.NewSignal[*materialListSnapshot](nil),
 		previewWidth:           ui.NewSignal[float32](previewDefaultWidth),
@@ -758,9 +800,11 @@ func NewApp(service ...Service) *App {
 		pageSize:                ui.NewSignal(prefs.PageSize),
 		catalogRequest:          ui.NewSignal(uint64(0)),
 		catalogBusy:             ui.NewSignal(false),
+		mediaRevision:           ui.NewSignal[uint64](1),
 		catalogStatus:           ui.NewSignal("授权目录尚未刷新"),
-		catalogAttempt:          ui.NewSignal(uint64(0)),
-		collectionsRequest:      ui.NewSignal(uint64(0)),
+		collectionForm:          newCollectionCreateForm(),
+		collectionShare:         newCollectionShareForm(),
+		collectionsRequest:      ui.NewSignal(collectionListRequest{}),
 		collectionsItems:        ui.NewSignal[*collectionListSnapshot](nil),
 		collectionsLoading:      ui.NewSignal(false),
 		collectionsKeyword:      ui.NewSignal(""),
@@ -803,6 +847,9 @@ func NewApp(service ...Service) *App {
 		translucentSide:         ui.NewSignal(prefs.TranslucentSidebar),
 		contrastValue:           ui.NewSignal(prefs.Contrast),
 		contrastSlider:          ui.NewSignal(float64(prefs.Contrast)),
+		hoverAutoplay:           ui.NewSignal(prefs.HoverAutoplay),
+		previewSound:            ui.NewSignal(prefs.PreviewSound),
+		hoverLoop:               ui.NewSignal(prefs.HoverLoop),
 		pointerCursor:           ui.NewSignal(prefs.PointerCursor),
 		advancedOpen:            ui.NewSignal(true),
 		appearanceNotice:        ui.NewSignal(""),
@@ -868,6 +915,9 @@ func (a *App) currentPreferences() Preferences {
 		ReducedMotion:      a.reducedMotion.Peek(),
 		TranslucentSidebar: a.translucentSide.Peek(),
 		Contrast:           a.contrastValue.Peek(),
+		HoverAutoplay:      a.hoverAutoplay.Peek(),
+		PreviewSound:       a.previewSound.Peek(),
+		HoverLoop:          a.hoverLoop.Peek(),
 		PointerCursor:      a.pointerCursor.Peek(),
 		MaterialsLayout:    a.materialsLayout.Peek(),
 		PageSize:           a.pageSize.Peek(),
@@ -880,7 +930,9 @@ func (a *App) persistPreferences() {
 	if a.preferencesStore == nil {
 		return
 	}
-	_ = a.preferencesStore.Save(a.currentPreferences())
+	if err := a.preferencesStore.Save(a.currentPreferences()); err != nil {
+		a.preferencesStatus.Set("偏好已生效，保存失败，重启后可能恢复原值。")
+	}
 }
 
 func (a *App) applyPreferences(prefs Preferences, save bool) {
@@ -900,6 +952,9 @@ func (a *App) applyPreferences(prefs Preferences, save bool) {
 	a.translucentSide.Set(normalized.TranslucentSidebar)
 	a.contrastValue.Set(normalized.Contrast)
 	a.contrastSlider.Set(float64(normalized.Contrast))
+	a.hoverAutoplay.Set(normalized.HoverAutoplay)
+	a.previewSound.Set(normalized.PreviewSound)
+	a.hoverLoop.Set(normalized.HoverLoop)
 	a.pointerCursor.Set(normalized.PointerCursor)
 	a.materialsLayout.Set(normalized.MaterialsLayout)
 	a.layoutSelection.Set(layoutIndex(normalized.MaterialsLayout))
@@ -1256,8 +1311,8 @@ func (a *App) setSidebarExpanded(expanded bool) {
 }
 
 func (a *App) resetPreferences() {
+	a.preferencesStatus.Set("已恢复默认显示、浏览与播放设置")
 	a.applyPreferences(DefaultPreferences(), true)
-	a.preferencesStatus.Set("已恢复默认显示与浏览设置")
 	if a.signedIn.Peek() && a.ServiceAvailable() {
 		a.startMaterialSearch()
 	}
@@ -1308,13 +1363,21 @@ func (a *App) View() {
 	signOut := ui.NewAsync(a.signOutRequest.Get, a.fetchSignOut)
 	materials := ui.NewAsync(a.searchRequest.Get, a.fetchMaterials)
 	materialTags := ui.NewAsync(a.materialTagsRequest.Get, a.fetchMaterialTags)
-	materialPreview := ui.NewAsync(a.previewRequest.Get, a.fetchMaterialPreview)
+	a.watchFullPreview()
+	ui.Watch(a.selectedPage.Get, func(page, _ Page) {
+		a.dragNotice.Set("")
+		if page != PageMaterials && page != PageCollections && a.previewMaterial.Peek() != nil {
+			a.closeMaterialPreview()
+		}
+	})
 	materialDownload := ui.NewAsync(a.downloadRequest.Get, a.performMaterialDownload)
 	videoUploadWorkspace := ui.NewAsync(a.videoUploadWorkspaceReq.Get, a.fetchVideoUploadWorkspace)
 	videoUploadCreateDir := ui.NewAsync(a.videoUploadCreateReq.Get, a.performCreateVideoUploadDir)
 	videoUploadPublish := ui.NewAsync(a.videoUploadPublishSeq.Get, a.performVideoUploadPublish)
 	videoUploadPick := ui.NewAsync(a.videoUploadPickerReq.Get, a.performVideoUploadPick)
 	catalog := ui.NewAsync(a.catalogRequest.Get, a.fetchAuthorizedCatalog)
+	a.bindCollectionCreation()
+	a.bindCollectionSharing()
 	collections := ui.NewAsync(a.collectionsRequest.Get, a.fetchCollections)
 	collectionDetail := ui.NewAsync(a.collectionDetailReq.Get, a.fetchCollectionDetail)
 	diagnostics := ui.NewAsync(a.diagnosticsRequest.Get, a.fetchDiagnostics)
@@ -1360,6 +1423,9 @@ func (a *App) View() {
 			a.persistPreferences()
 		}
 	})
+	ui.Watch(a.hoverAutoplay.Get, func(_, _ bool) { a.persistPreferences() })
+	ui.Watch(a.hoverLoop.Get, func(_, _ bool) { a.persistPreferences() })
+	ui.Watch(a.previewSound.Get, func(_, _ bool) { a.persistPreferences() })
 	ui.Watch(a.pointerCursor.Get, func(_, _ bool) {
 		a.persistPreferences()
 	})
@@ -1427,6 +1493,11 @@ func (a *App) View() {
 			a.startNewMaterialSearch()
 		}
 	})
+	ui.Shortcut(ui.Cmd, ui.KeyA, func() {
+		if a.signedIn.Peek() && a.selectedPage.Peek() == PageMaterials {
+			a.selectAllVisibleMaterials()
+		}
+	})
 	ui.Shortcut(ui.Cmd, ui.KeyR, func() {
 		if a.signedIn.Peek() {
 			a.refreshAuthorizedCatalog()
@@ -1489,12 +1560,7 @@ func (a *App) View() {
 		}
 		a.loginError.Set("")
 		a.password.Set("")
-		a.account.Set(result.Account)
-		a.signedIn.Set(true)
-		a.resetPageHistory(PageMaterials)
-		a.refreshAuthorizedCatalog()
-		a.refreshMaterialTags()
-		a.startMaterialSearch()
+		a.beginSession(result.Account)
 	})
 	ui.Watch(func() feishuConnectionsOutcome { return feishuConnections.Get() }, func(result, _ feishuConnectionsOutcome) {
 		a.applyFeishuConnectionsOutcome(result)
@@ -1521,12 +1587,7 @@ func (a *App) View() {
 			return
 		}
 		a.loginError.Set("")
-		a.account.Set(result.Account)
-		a.signedIn.Set(true)
-		a.resetPageHistory(PageMaterials)
-		a.refreshAuthorizedCatalog()
-		a.refreshMaterialTags()
-		a.startMaterialSearch()
+		a.beginSession(result.Account)
 	})
 	ui.Watch(func() signOutOutcome { return signOut.Get() }, func(result, _ signOutOutcome) {
 		if result.Sequence == 0 {
@@ -1545,6 +1606,24 @@ func (a *App) View() {
 			a.sortValue.Set("")
 			a.sortPopoverOpen.Set(false)
 			a.selectedTagIDs.Set("")
+			a.materialsItems.Set(nil)
+			a.materialsPageNumber.Set(0)
+			a.materialsLoading.Set(false)
+			a.materialsRefreshing.Set(false)
+			a.materialsError.Set("")
+			a.materialsScroll.ScrollTo(0, 0)
+			a.materialsTotal.Set(0)
+			a.materialsEmpty.Set(true)
+			a.searchRequest.Set(SearchRequest{})
+			a.recovery.cancel()
+			a.recovery.retryAllowed = false
+			if !a.recovery.offline {
+				a.serviceStatus.Set("服务已接入")
+			}
+			a.mediaRevision.Set(1)
+			a.catalogRequest.Set(0)
+			a.catalogBusy.Set(false)
+			a.catalogStatus.Set("授权目录尚未刷新")
 			a.materialTags.Set(nil)
 			a.materialTagsLoading.Set(false)
 			a.materialTagsError.Set("")
@@ -1558,50 +1637,8 @@ func (a *App) View() {
 			a.globalError.Set(result.Error)
 		}
 	})
-	ui.Watch(func() materialsOutcome { return materials.Get() }, func(result, _ materialsOutcome) {
-		if result.Sequence == 0 {
-			return
-		}
-		a.materialsText.Set(result.Text)
-		a.materialsItems.Set(result.Items)
-		a.materialsEmpty.Set(result.Empty)
-		a.materialsError.Set(result.Error)
-		if result.Page > 0 {
-			a.materialsPageNumber.Set(result.Page)
-		}
-		a.materialsTotal.Set(result.Total)
-		if result.PageSize > 0 {
-			a.pageSize.Set(result.PageSize)
-		}
-		if currentSelected := a.selectedMaterialIDs.Peek(); currentSelected != "" {
-			pruned := pruneSelectedMaterialIDs(currentSelected, result.Items)
-			if pruned != currentSelected {
-				a.selectedMaterialIDs.Set(pruned)
-			}
-		}
-	})
-	ui.Watch(func() materialPreviewOutcome { return materialPreview.Get() }, func(result, _ materialPreviewOutcome) {
-		if result.Sequence == 0 {
-			return
-		}
-		expected := a.previewRequest.Peek()
-		current := a.previewMaterial.Peek()
-		if result.Sequence != expected.Sequence || current == nil || current.ID != result.MaterialID {
-			if result.Player != nil {
-				result.Player.Close()
-			}
-			return
-		}
-		if oldPlayer := a.previewPlayer.Peek(); oldPlayer != nil && oldPlayer != result.Player {
-			oldPlayer.Close()
-		}
-		a.previewLoading.Set(false)
-		a.previewError.Set(result.Error)
-		a.previewNote.Set(result.Note)
-		a.previewBitmap.Set(result.Bitmap)
-		a.previewPlayer.Set(result.Player)
-		a.previewIsProxy.Set(result.IsProxyPreview)
-		a.previewUnsupported.Set(result.Unsupported)
+	ui.Watch(materials.Get, func(result, _ materialsOutcome) {
+		a.applyMaterialsOutcome(result)
 	})
 	ui.Watch(func() materialDownloadOutcome { return materialDownload.Get() }, func(result, _ materialDownloadOutcome) {
 		if result.Sequence == 0 || result.Sequence != a.downloadRequest.Peek().Sequence {
@@ -1680,6 +1717,7 @@ func (a *App) View() {
 		if result.Sequence == 0 || result.Sequence != a.videoUploadPublishSeq.Peek() {
 			return
 		}
+		a.finishVideoUpload(result)
 		a.videoUploadBusy.Set(false)
 		if result.Notice != "" {
 			a.videoUploadNotice.Set(result.Notice)
@@ -1724,19 +1762,7 @@ func (a *App) View() {
 			}
 		}
 	})
-	ui.Watch(func() catalogOutcome { return catalog.Get() }, func(result, _ catalogOutcome) {
-		if result.Sequence == 0 {
-			return
-		}
-		a.catalogBusy.Set(false)
-		a.catalogAttempt.Set(result.Sequence)
-		if result.Error != "" {
-			a.catalogStatus.Set(result.Error)
-			return
-		}
-		a.catalogStatus.Set(fmt.Sprintf("授权目录已更新，共 %d 项", result.Count))
-		a.refreshRuntimeOverview()
-	})
+	ui.Watch(catalog.Get, func(result, _ catalogOutcome) { a.applyCatalogOutcome(result) })
 	ui.Watch(func() collectionsOutcome { return collections.Get() }, func(result, _ collectionsOutcome) {
 		a.applyCollectionsOutcome(result)
 	})
@@ -2178,11 +2204,24 @@ func (a *App) submitLogin() {
 	a.loginAttempt.Set(id)
 }
 
+func (a *App) beginSession(account Account) {
+	a.account.Set(account)
+	// Wait for the complete list, including after a previous account's
+	// deny-all catalog. Card visibility alone must not start a preview.
+	a.mediaRevision.Set(0)
+	a.signedIn.Set(true)
+	a.resetPageHistory(PageMaterials)
+	a.refreshAuthorizedCatalog()
+	a.refreshMaterialTags()
+	a.startMaterialSearch()
+}
+
 func (a *App) submitSignOut() {
 	if !a.ServiceAvailable() || a.signOutBusy.Peek() {
 		return
 	}
 	a.sequence++
+	a.closeMaterialPreview()
 	a.signOutBusy.Set(true)
 	a.globalError.Set("")
 	a.signOutRequest.Set(a.sequence)
@@ -2192,26 +2231,11 @@ func (a *App) startMaterialSearch() {
 	if !a.ServiceAvailable() || !a.signedIn.Peek() {
 		return
 	}
-	a.materialsPageNumber.Set(1)
-	a.loadMaterialPage(1)
-}
-
-func (a *App) showMaterialPage(offset int) {
-	if !a.ServiceAvailable() || !a.signedIn.Peek() {
-		return
-	}
-	page := a.materialsPageNumber.Peek() + offset
-	if page < 1 || page > a.materialPageCount() {
-		return
-	}
-	a.loadMaterialPage(page)
-}
-
-func (a *App) loadMaterialPage(page int) {
 	orderBy, direction := parseMaterialSort(a.sortValue.Peek())
-	a.sequence++
-	a.searchRequest.Set(SearchRequest{
-		Sequence:         a.sequence,
+	a.materialsScroll.ScrollTo(0, 0)
+	a.materialsPageNumber.Set(0)
+	a.materialsRefreshing.Set(false)
+	a.requestMaterials(SearchRequest{
 		Keyword:          strings.TrimSpace(a.searchKeyword.Peek()),
 		Filter:           strings.TrimSpace(a.searchFilter.Peek()),
 		TagIDsKey:        a.selectedTagIDs.Peek(),
@@ -2219,8 +2243,92 @@ func (a *App) loadMaterialPage(page int) {
 		UploadTimeEnd:    strings.TrimSpace(a.uploadTimeEnd.Peek()),
 		OrderBy:          orderBy,
 		OrderByDirection: direction,
-		Page:             page,
+		Page:             1,
+		PageSize:         a.pageSize.Peek(),
 	})
+}
+
+func (a *App) requestMaterials(request SearchRequest) {
+	a.sequence++
+	request.Sequence = a.sequence
+	a.materialsError.Set("")
+	a.materialsLoading.Set(true)
+	a.searchRequest.Set(request)
+}
+
+func (a *App) refreshMaterials() {
+	request := a.searchRequest.Peek()
+	if !a.ServiceAvailable() || !a.signedIn.Peek() || (request.Page == 1 && a.materialsLoading.Peek()) {
+		return
+	}
+	a.refreshMaterialTags()
+	if request.Sequence == 0 {
+		a.startMaterialSearch()
+	} else {
+		request.Page = 1
+		a.requestMaterials(request)
+	}
+	a.materialsRefreshing.Set(true)
+}
+
+func (a *App) loadMoreMaterials() {
+	if !a.ServiceAvailable() || !a.signedIn.Peek() || a.materialsLoading.Peek() {
+		return
+	}
+	if !a.hasMoreMaterials() {
+		return
+	}
+	// Use the submitted query even if the search field has an unsubmitted edit.
+	request := a.searchRequest.Peek()
+	request.Page = a.materialsPageNumber.Peek() + 1
+	a.requestMaterials(request)
+}
+
+func (a *App) applyMaterialsOutcome(result materialsOutcome) {
+	request := a.searchRequest.Peek()
+	if result.Sequence == 0 || !a.signedIn.Peek() || result.Sequence != request.Sequence {
+		return
+	}
+	a.materialsLoading.Set(false)
+	a.materialsRefreshing.Set(false)
+	a.materialsError.Set(result.Error)
+	if result.Error != "" {
+		if a.materialsPageNumber.Peek() == 0 {
+			a.materialsItems.Set(nil)
+			a.materialsEmpty.Set(true)
+			a.materialsTotal.Set(0)
+			a.clearMaterialSelection()
+		}
+		return
+	}
+
+	if request.Page == 1 {
+		a.materialsScroll.ScrollTo(0, 0)
+	}
+	next := &materialListSnapshot{SearchSequence: result.Sequence}
+	if current := a.materialsItems.Peek(); request.Page > 1 && current != nil {
+		next.SearchSequence = current.SearchSequence
+		next.Items = append(next.Items, current.Items...)
+	}
+	if result.Items != nil {
+		seen := make(map[string]bool, len(next.Items)+len(result.Items.Items))
+		for _, item := range next.Items {
+			seen[item.ID] = true
+		}
+		for _, item := range result.Items.Items {
+			if !seen[item.ID] {
+				next.Items = append(next.Items, item)
+				seen[item.ID] = true
+			}
+		}
+	}
+	a.materialsItems.Set(next)
+	a.materialsEmpty.Set(len(next.Items) == 0)
+	a.materialsPageNumber.Set(request.Page)
+	a.materialsTotal.Set(result.Total)
+	if selected := a.selectedMaterialIDs.Peek(); selected != "" {
+		a.selectedMaterialIDs.Set(pruneSelectedMaterialIDs(selected, next))
+	}
 }
 
 func (a *App) refreshMaterialTags() {
@@ -2270,17 +2378,8 @@ func (a *App) openMaterialPreview(item Material) {
 		}
 		return
 	}
-	if oldPlayer := a.previewPlayer.Peek(); oldPlayer != nil {
-		oldPlayer.Close()
-		a.previewPlayer.Set(nil)
-	}
 	a.previewMaterial.Set(&itemCopy)
-	a.previewBitmap.Set(nil)
-	a.previewError.Set("")
-	a.previewNote.Set("")
-	a.previewIsProxy.Set(false)
-	a.previewUnsupported.Set(false)
-	a.reloadMaterialPreview()
+	a.startMaterialPreview()
 }
 
 const maxPreviewTabs = 6
@@ -2352,14 +2451,20 @@ func (a *App) togglePreviewExpandedWidth() {
 }
 
 func (a *App) reloadMaterialPreview() {
+	if current := a.previewMaterial.Peek(); current != nil {
+		if provider, ok := a.service.(videoFallbackProvider); ok {
+			provider.InvalidateVideoPreview(current.ID)
+		}
+	}
+	a.startMaterialPreview()
+}
+
+func (a *App) startMaterialPreview() {
 	current := a.previewMaterial.Peek()
 	if current == nil {
 		return
 	}
-	if oldPlayer := a.previewPlayer.Peek(); oldPlayer != nil {
-		oldPlayer.Close()
-		a.previewPlayer.Set(nil)
-	}
+	a.previewPlayer.Set(nil)
 	a.previewBitmap.Set(nil)
 	a.previewError.Set("")
 	a.previewNote.Set("")
@@ -2370,6 +2475,14 @@ func (a *App) reloadMaterialPreview() {
 		return
 	}
 	a.sequence++
+	if a.mediaRevision.Peek() == 0 {
+		a.refreshAuthorizedCatalog()
+		a.previewLoading.Set(a.catalogBusy.Peek())
+		if !a.catalogBusy.Peek() {
+			a.previewError.Set(a.catalogStatus.Peek())
+		}
+		return
+	}
 	a.previewLoading.Set(true)
 	a.previewRequest.Set(materialPreviewRequest{
 		Sequence:   a.sequence,
@@ -2379,10 +2492,7 @@ func (a *App) reloadMaterialPreview() {
 }
 
 func (a *App) closeMaterialPreview() {
-	if oldPlayer := a.previewPlayer.Peek(); oldPlayer != nil {
-		oldPlayer.Close()
-		a.previewPlayer.Set(nil)
-	}
+	a.previewPlayer.Set(nil)
 	a.previewMaterial.Set(nil)
 	a.previewTabs.Set(nil)
 	a.previewBitmap.Set(nil)
@@ -2397,17 +2507,26 @@ func (a *App) closeMaterialPreview() {
 
 func (a *App) stepMaterialPreview(offset int) {
 	current := a.previewMaterial.Peek()
-	snapshot := a.materialsItems.Peek()
-	if current == nil || snapshot == nil || len(snapshot.Items) == 0 {
+	if current == nil {
 		return
 	}
-	for idx, item := range snapshot.Items {
+	var items []Material
+	if a.selectedPage.Peek() == PageCollections {
+		for _, entry := range a.filteredCollectionItems() {
+			if !entry.Missing {
+				items = append(items, entry.ToMaterial())
+			}
+		}
+	} else if snapshot := a.materialsItems.Peek(); snapshot != nil {
+		items = snapshot.Items
+	}
+	for idx, item := range items {
 		if item.ID == current.ID {
 			target := idx + offset
-			if target < 0 || target >= len(snapshot.Items) {
+			if target < 0 || target >= len(items) {
 				return
 			}
-			a.openMaterialPreview(snapshot.Items[target])
+			a.openMaterialPreview(items[target])
 			return
 		}
 	}
@@ -2475,6 +2594,58 @@ func (a *App) selectedMaterials() []Material {
 		}
 	}
 	return items
+}
+
+func (a *App) materialDragData(entry mediaCardItem) transfer.Data {
+	id := strings.TrimSpace(entry.Material.ID)
+	if entry.Missing || id == "" {
+		return transfer.Data{}
+	}
+	if !hasSelectedTagID(a.selectedMaterialIDs.Peek(), id) {
+		return a.dragFiles([]string{id}, 0)
+	}
+	return a.dragFiles(a.selectedResourceIDs(), 0)
+}
+
+func (a *App) selectedResourceIDs() []string {
+	selected := a.selectedMaterials()
+	ids := make([]string, 0, len(selected))
+	for _, item := range selected {
+		ids = append(ids, item.ID)
+	}
+	return ids
+}
+
+func (a *App) dragFiles(ids []string, skipped int) transfer.Data {
+	a.dragNotice.Set("")
+	provider, ok := a.service.(materialDragPathProvider)
+	if !ok || !a.signedIn.Peek() || a.catalogBusy.Peek() {
+		a.dragNotice.Set("只读工作区尚未就绪，请检查挂载状态。")
+		return transfer.Data{}
+	}
+	if len(ids) == 0 {
+		a.dragNotice.Set("没有可拖出的素材。")
+		return transfer.Data{}
+	}
+	result, err := provider.ResolveMaterialDragPaths(context.Background(), ids)
+	if err != nil {
+		a.dragNotice.Set("请先在设置中检查只读工作区并刷新授权目录。")
+		return transfer.Data{}
+	}
+	if len(result.Paths) == 0 {
+		a.dragNotice.Set("所选素材当前不可用，请刷新授权目录。")
+		return transfer.Data{}
+	}
+	data, err := transfer.FileData(result.Paths...)
+	if err != nil {
+		a.dragNotice.Set("挂载路径无效，无法拖出素材。")
+		return transfer.Data{}
+	}
+	skipped += len(result.MissingIDs)
+	if skipped > 0 {
+		a.dragNotice.Set(fmt.Sprintf("可拖出 %d 项，已跳过 %d 项不可用素材", len(result.Paths), skipped))
+	}
+	return data
 }
 
 func (a *App) previewFirstSelectedMaterial() {
@@ -2557,16 +2728,10 @@ func sanitizeSuggestedDownloadName(name string, isArchive bool) string {
 	return cleaned
 }
 
-func (a *App) materialPageCount() int {
-	pageSize := a.pageSize.Peek()
-	if pageSize < 1 {
-		return 1
-	}
-	total := a.materialsTotal.Peek()
-	if total <= 0 {
-		return 1
-	}
-	return (total + pageSize - 1) / pageSize
+func (a *App) hasMoreMaterials() bool {
+	page := a.materialsPageNumber.Get()
+	size := a.searchRequest.Get().PageSize
+	return page > 0 && size > 0 && page*size < a.materialsTotal.Get()
 }
 
 func (a *App) StartSessionRestore() {
@@ -2583,11 +2748,19 @@ func (a *App) StartSessionRestore() {
 }
 
 func (a *App) refreshAuthorizedCatalog() {
-	if !a.ServiceAvailable() || !a.signedIn.Peek() || a.catalogBusy.Peek() {
+	if !a.ServiceAvailable() || !a.signedIn.Peek() || a.signOutBusy.Peek() || a.catalogBusy.Peek() || a.recovery.quitting || a.recovery.offline {
 		return
 	}
+	a.recovery.cancel()
 	a.sequence++
+	a.serviceStatus.Set("正在核对授权")
 	a.catalogBusy.Set(true)
+	if a.mediaRevision.Peek() != 0 {
+		a.suspendPreviews("正在核对素材授权…")
+	}
+	if a.previewMaterial.Peek() != nil {
+		a.previewLoading.Set(true)
+	}
 	a.catalogRequest.Set(a.sequence)
 }
 
@@ -2737,7 +2910,10 @@ func (a *App) fetchMaterials(ctx context.Context, request SearchRequest) (materi
 	if pageNumber < 1 {
 		pageNumber = 1
 	}
-	pageSize := a.pageSize.Peek()
+	pageSize := request.PageSize
+	if pageSize < 1 {
+		pageSize = a.pageSize.Peek()
+	}
 	result, err := a.service.SearchMaterials(ctx, MaterialQuery{
 		Keyword:          request.Keyword,
 		Filter:           request.Filter,
@@ -2755,20 +2931,9 @@ func (a *App) fetchMaterials(ctx context.Context, request SearchRequest) (materi
 	if len(result.Items) == 0 {
 		return materialsOutcome{Sequence: request.Sequence, Empty: true, Page: result.Page, Total: result.Total, PageSize: result.PageSize}, nil
 	}
-	lines := make([]string, 0, len(result.Items))
-	for _, item := range result.Items {
-		label := item.Name
-		if label == "" {
-			label = item.ID
-		}
-		if item.Category != "" || item.Status != "" {
-			label += "    " + strings.TrimSpace(item.Category+" · "+item.Status)
-		}
-		lines = append(lines, "•  "+label)
-	}
 	return materialsOutcome{
-		Sequence: request.Sequence, Text: strings.Join(lines, "\n"),
-		Items: &materialListSnapshot{Items: append([]Material(nil), result.Items...)}, Empty: false,
+		Sequence: request.Sequence,
+		Items:    &materialListSnapshot{Items: append([]Material(nil), result.Items...)}, Empty: false,
 		Page: result.Page, Total: result.Total, PageSize: result.PageSize,
 	}, nil
 }
@@ -2827,17 +2992,24 @@ func (a *App) fetchMaterialPreview(ctx context.Context, request materialPreviewR
 		}, nil
 	}
 
-	preview, err := provider.LoadMaterialPreview(ctx, request.MaterialID, request.Kind)
+	var preview MaterialPreview
+	var err error
+	if fallback, ok := a.service.(videoFallbackProvider); ok && request.Source {
+		preview, err = fallback.LoadCompatibleVideo(ctx, request.MaterialID)
+	} else {
+		preview, err = provider.LoadMaterialPreview(ctx, request.MaterialID, request.Kind)
+	}
 	if err != nil {
 		clear(preview.ImageBytes)
 		if preview.Player != nil {
-			preview.Player.Close()
+			a.postUI(preview.Player.Close)
 		}
 		return materialPreviewOutcome{
-			Sequence:   request.Sequence,
-			MaterialID: request.MaterialID,
-			Kind:       request.Kind,
-			Error:      materialPreviewFailureMessage(err),
+			Sequence:       request.Sequence,
+			MaterialID:     request.MaterialID,
+			Kind:           request.Kind,
+			Error:          materialPreviewFailureMessage(err),
+			PlaybackFailed: errors.Is(err, ErrVideoPlayback),
 		}, nil
 	}
 
@@ -3149,22 +3321,47 @@ func pruneSelectedMaterialIDs(key string, snapshot *materialListSnapshot) string
 	return strings.Join(next, ",")
 }
 
+const mountUnavailableText = "目录已同步 · 暂不支持只读挂载"
+
 func (a *App) fetchAuthorizedCatalog(ctx context.Context, sequence uint64) (catalogOutcome, error) {
 	if sequence == 0 || !a.ServiceAvailable() {
 		return catalogOutcome{Sequence: sequence}, nil
 	}
 	count, err := a.service.RefreshAuthorizedCatalog(ctx)
 	if err != nil {
-		return catalogOutcome{Sequence: sequence, Error: "授权目录刷新失败，请检查连接后重试。"}, nil
+		message := "授权目录同步失败，请重试。"
+		switch {
+		case errors.Is(err, ErrMountBusy):
+			message = "旧挂载待卸载，请关闭占用素材后刷新。"
+		case errors.Is(err, ErrDriveOccupied):
+			message = "工作区盘符被占用，请释放后刷新。"
+		case errors.Is(err, ErrMountUnavailable):
+			message = mountUnavailableText
+		case errors.Is(err, ErrMountFailed):
+			message = "只读工作区挂载失败，请重试。"
+		}
+		ready := errors.Is(err, ErrDriveOccupied) || errors.Is(err, ErrMountUnavailable) || (errors.Is(err, ErrMountBusy) && count > 0)
+		var coded publicCodeError
+		transient := errors.As(err, &coded) && (coded.PublicCode() == "transport" || coded.PublicCode() == "timeout")
+		return catalogOutcome{Sequence: sequence, Error: message, Ready: ready, Transient: transient}, nil
 	}
-	return catalogOutcome{Sequence: sequence, Count: count}, nil
+	return catalogOutcome{Sequence: sequence, Count: count, Ready: true}, nil
 }
 
-func (a *App) fetchCollections(ctx context.Context, sequence uint64) (collectionsOutcome, error) {
+func (a *App) fetchCollections(ctx context.Context, request collectionListRequest) (collectionsOutcome, error) {
+	sequence := request.Sequence
 	if sequence == 0 || !a.ServiceAvailable() {
 		return collectionsOutcome{Sequence: sequence, Empty: true}, nil
 	}
-	items, err := a.service.ListCollections(ctx)
+	load := a.service.ListCollections
+	if request.Shared {
+		provider, ok := a.service.(sharedCollectionProvider)
+		if !ok {
+			return collectionsOutcome{Sequence: sequence, Empty: true, Error: "当前客户端暂不支持共享合集。"}, nil
+		}
+		load = provider.ListSharedCollections
+	}
+	items, err := load(ctx)
 	if err != nil {
 		return collectionsOutcome{Sequence: sequence, Empty: true, Error: "合集加载失败，请检查连接后重试。"}, nil
 	}
@@ -3235,6 +3432,9 @@ func (a *App) fetchClearMediaCache(ctx context.Context, sequence uint64) (cacheC
 		return cacheClearOutcome{Sequence: sequence, Error: "当前运行模式未接入本地缓存管理。"}, nil
 	}
 	summary, err := manager.ClearMediaCache(ctx)
+	if errors.Is(err, ErrMountBusy) {
+		return cacheClearOutcome{Sequence: sequence, Error: "工作区仍在使用，请先关闭剪辑软件中的素材再清理。"}, nil
+	}
 	if err != nil {
 		return cacheClearOutcome{Sequence: sequence, Error: "清理缓存失败，请稍后重试。"}, nil
 	}
@@ -3429,40 +3629,6 @@ func Run(service ...Service) error {
 	mygo.App.SetVersion(Version)
 	mygo.App.SetLanguages("zh-Hans")
 	mygo.Theme.SetSource(themeSourceForMode(app.themeMode.Peek()))
-	if shutdowner, ok := app.service.(interface{ Shutdown(context.Context) error }); ok {
-		var shutdownInProgress atomic.Bool
-		var shutdownComplete atomic.Bool
-		mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
-			if shutdownComplete.Load() {
-				return
-			}
-			if event.SessionEnding {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				if shutdowner.Shutdown(ctx) == nil {
-					shutdownComplete.Store(true)
-				}
-				return
-			}
-			event.PreventDefault()
-			if !shutdownInProgress.CompareAndSwap(false, true) {
-				return
-			}
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				err := shutdowner.Shutdown(ctx)
-				cancel()
-				shutdownInProgress.Store(false)
-				if err != nil {
-					app.globalError.Set("挂载尚未安全卸载，请先关闭剪辑软件后重试退出。")
-					app.loginError.Set("挂载尚未安全卸载，请先关闭剪辑软件后重试退出。")
-					return
-				}
-				shutdownComplete.Store(true)
-				mygo.App.Quit()
-			}()
-		})
-	}
 	mygo.App.WhenReady(func() {
 		if runtime.GOOS == "darwin" {
 			mygo.App.SetMenu(app.macOSApplicationMenu())
@@ -3478,6 +3644,20 @@ func Run(service ...Service) error {
 			TitleBarHeight: windowBandMinHeight,
 			Content:        ui.View(app.View),
 		})
+		showMainWindow := func() {
+			if window.IsMinimized() {
+				window.Restore()
+			}
+			window.Show()
+			window.Focus()
+		}
+		mygo.App.OnSecondInstance(func([]string, string) { showMainWindow() })
+		mygo.App.OnActivate(func(visible bool) {
+			if !visible {
+				showMainWindow()
+			}
+		})
+		app.attachLifecycle(window, showMainWindow)
 		app.applyVibrancy = func(enabled bool) {
 			if enabled {
 				window.SetVibrancy(mygo.VibrancyMenu)

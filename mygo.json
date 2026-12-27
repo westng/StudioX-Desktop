@@ -3,6 +3,7 @@
   "slug": "studio-x",
   "identifier": "com.westng.StudioX-Desktop",
   "version": "0.1.0",
+  "icon": "resources/icon.png",
   "main": "./cmd/studiox",
   "macos": {
     "infoPlist": {

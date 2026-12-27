@@ -6,7 +6,7 @@ StudioX 剪辑员工端的 Go/MyGo 双平台客户端。项目将登录、Cloud 
 
 新工程正在从旧 Windows WPF 和 macOS SwiftUI 客户端迁移。旧项目的契约与测试依据已归档到 [`docs/legacy`](docs/legacy/README.md)。代码存在、单元测试通过或最小窗口构建成功都不能替代 WinFsp、macOS 文件系统扩展、目标剪辑软件和安装生命周期验收。
 
-共享核心当前包含 Cloud 登录与 refresh-token 轮换、完整素材清单 generation 同步、读取绑定与 Ticket 租约适配、HEAD/Range 读取、内存与 AES-GCM 磁盘缓存，以及脱敏诊断。MyGo 页面通过应用服务接口调用登录、会话恢复、素材、合集、设置和诊断能力。素材页已支持服务端分页与当前页筛选，当前界面仍是功能原型，视频预览、真实文件拖放和发行交互尚未完成。
+共享核心当前包含 Cloud 登录与 refresh-token 轮换、完整素材清单 generation 同步、读取绑定与 Ticket 租约适配、HEAD/Range 读取、内存与 AES-GCM 磁盘缓存，以及脱敏诊断。MyGo 页面通过应用服务接口调用登录、会话恢复、素材、合集、设置和诊断能力。素材页支持服务端分页、当前页筛选、可视区域封面加载和视频预览代码，真实节点与双平台播放验收仍未完成。素材库和合集条目已接入原生文件列表拖拽，服务层仅从当前授权目录及活动挂载解析路径；macOS 挂载未实现，Windows/macOS 剪辑软件拖入尚未实机验收。
 
 Windows 已接入 DPAPI 凭据保护、加密凭据文件原子替换和 WinFsp 只读适配。适配器会显式拒绝写入、创建、删除、重命名、安全描述符和属性修改。macOS 已接入 Keychain 凭据适配，真实文件系统挂载尚未实现，FSKit/macFUSE 路线仍待 P0 决策。因此 macOS 当前不能把授权素材交付给剪辑软件。Windows WinFsp runtime、Windows DPAPI、macOS Keychain、真实挂载、剪辑软件、安装和发行仍没有实机验收证据。
 

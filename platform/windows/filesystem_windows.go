@@ -196,11 +196,14 @@ func (*winFSPReadOnlyBehavior) SetVolumeLabel(
 
 type winFSPMount struct {
 	native     *winfsp.FileSystem
+	activity   *ports.MountActivity
 	mountPoint string
 	cancel     context.CancelFunc
 	done       chan struct{}
 	once       sync.Once
 }
+
+func (m *winFSPMount) Activity() *ports.MountActivity { return m.activity }
 
 func (m *winFSPMount) MountPoint() string { return m.mountPoint }
 
@@ -211,6 +214,9 @@ func (m *winFSPMount) Close(ctx context.Context) error {
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, unmountTimeout)
 	defer cancel()
+	if !m.activity.Drain(ctx) {
+		return ctx.Err()
+	}
 	m.once.Do(func() {
 		m.cancel()
 		go func() {
@@ -235,6 +241,13 @@ func mountReadOnly(ctx context.Context, mountPoint string, files []ports.File) (
 	}
 	if !validDriveMountPoint(mountPoint) {
 		return nil, errInvalidMountPoint
+	}
+	drives, err := syswindows.GetLogicalDrives()
+	if err != nil {
+		return nil, errors.New("could not check drive availability")
+	}
+	if driveOccupied(mountPoint, drives) {
+		return nil, ports.ErrDriveOccupied
 	}
 	treeContext, cancel := context.WithCancel(context.Background())
 	tree, err := newReadOnlyTree(files, treeContext)
@@ -268,12 +281,15 @@ func mountReadOnly(ctx context.Context, mountPoint string, files []ports.File) (
 		cancel()
 		return nil, errors.New("could not mount the StudioX WinFsp volume")
 	}
-	if err := ctx.Err(); err != nil {
-		cancel()
-		go native.Unmount()
-		return nil, err
-	}
-	return &winFSPMount{native: native, mountPoint: strings.ToUpper(mountPoint), cancel: cancel, done: make(chan struct{})}, nil
+	mount := &winFSPMount{native: native, activity: &tree.activity, mountPoint: strings.ToUpper(mountPoint), cancel: cancel, done: make(chan struct{})}
+	// Return ownership even after cancellation so the service can revoke
+	// the catalog and coordinate the driver teardown, including retries.
+	return mount, ctx.Err()
+}
+
+func driveOccupied(mountPoint string, drives uint32) bool {
+	letter := strings.ToUpper(mountPoint)[0]
+	return drives&(1<<(letter-'A')) != 0
 }
 
 func validDriveMountPoint(value string) bool {

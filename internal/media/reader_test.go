@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"net/url"
 	"testing"
@@ -84,6 +85,37 @@ func TestReaderRejectsExpiredLeaseBeforeCache(t *testing.T) {
 	}
 }
 
+type expiringSource struct {
+	fakeSource
+	expire func()
+}
+
+func (s *expiringSource) Range(ctx context.Context, lease domain.ReadLease, meta domain.MediaSourceMetadata, offset int64, length int) ([]byte, error) {
+	data, err := s.fakeSource.Range(ctx, lease, meta, offset, length)
+	if offset > 0 {
+		s.expire()
+	}
+	return data, err
+}
+
+func TestReadLeaseExpiresDuringSecondRange(t *testing.T) {
+	now := time.Now()
+	expiry := now.Add(time.Minute)
+	lease := &fakeLease{lease: testLease(&url.URL{Scheme: "https", Host: "example.invalid"}, expiry)}
+	source := &expiringSource{fakeSource: fakeSource{data: []byte("abcdef")}, expire: func() { now = expiry }}
+	blocks, _ := cache.NewMemory(8)
+	reader, err := NewReader(lease, source, blocks, allowAll{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.now = func() time.Time { return now }
+	dst := make([]byte, 6)
+	n, err := reader.ReadAt(t.Context(), testFile(), 0, dst)
+	if n != 0 || err != domain.ErrLeaseExpired || !bytes.Equal(dst, make([]byte, 6)) || blocks.Snapshot().Entries != 1 {
+		t.Fatalf("expired range returned %d bytes or entered the cache: %v", n, err)
+	}
+}
+
 func TestReaderRejectsOldGenerationEvenWhenBlockIsCached(t *testing.T) {
 	u, _ := url.Parse("https://media.example/clip")
 	lease := &fakeLease{lease: testLease(u, time.Now().Add(time.Minute))}
@@ -137,5 +169,24 @@ func TestReaderRejectsFileOutsideCurrentCatalogBeforeLeaseOrCache(t *testing.T) 
 	}
 	if leases.calls != 0 || source.ranges != 0 || string(buffer) != "\x00\x00\x00" {
 		t.Fatalf("unauthorized request had side effects: leases=%d ranges=%d buffer=%q", leases.calls, source.ranges, buffer)
+	}
+}
+
+func TestReaderRefetchesMalformedCachedBlock(t *testing.T) {
+	file := testFile()
+	lease := &fakeLease{lease: testLease(&url.URL{Scheme: "https", Host: "example.invalid"}, time.Now().Add(time.Minute))}
+	source := &fakeSource{data: []byte("abcdef")}
+	blocks, _ := cache.NewMemory(16)
+	reader, err := NewReader(lease, source, blocks, allowAll{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := cache.Key{SubjectID: file.SubjectID, CatalogGeneration: file.CatalogGeneration, MaterialID: file.MaterialID, VersionID: file.VersionID, ContentDigest: file.ContentDigest}
+	for _, bad := range []string{"x", "xxxx"} {
+		blocks.Put(key, []byte(bad))
+		dst := make([]byte, 1)
+		if n, err := reader.ReadAt(t.Context(), file, 2, dst); n != 1 || err != nil || dst[0] != 'c' {
+			t.Fatal("invalid cached block was not replaced", err)
+		}
 	}
 }

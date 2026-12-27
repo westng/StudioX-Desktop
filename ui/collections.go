@@ -7,6 +7,7 @@ import (
 	"time"
 
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,6 +21,7 @@ type collectionDetailProvider interface {
 }
 
 type CollectionItem struct {
+	LoadPoster       func(context.Context) ([]byte, error) `json:"-"`
 	ID               string
 	ResourceID       string
 	Name             string
@@ -44,6 +46,7 @@ func (item CollectionItem) MaterialID() string {
 
 func (item CollectionItem) ToMaterial() Material {
 	return Material{
+		LoadPoster:       item.LoadPoster,
 		ID:               item.MaterialID(),
 		Name:             item.Name,
 		Category:         item.Category,
@@ -58,19 +61,27 @@ func (item CollectionItem) ToMaterial() Material {
 	}
 }
 
+type sharedCollectionProvider interface {
+	ListSharedCollections(context.Context) ([]Collection, error)
+}
+
+type collectionListRequest struct {
+	Sequence uint64
+	Shared   bool
+}
+
 type CollectionDetail struct {
-	Collection Collection
-	Items      []CollectionItem
+	CanShare    bool
+	SharedUsers []CollectionUser
+	Collection  Collection
+	Items       []CollectionItem
 }
 
 type collectionListSnapshot struct {
 	Items []Collection
 }
 
-type collectionDetailSnapshot struct {
-	Collection Collection
-	Items      []CollectionItem
-}
+type collectionDetailSnapshot = CollectionDetail
 
 type collectionDetailRequest struct {
 	Sequence     uint64
@@ -84,7 +95,20 @@ type collectionDetailOutcome struct {
 	Error        string
 }
 
+func (a *App) switchCollectionScope(shared bool) {
+	if shared == a.collectionsRequest.Peek().Shared {
+		return
+	}
+	a.closeMaterialPreview()
+	a.resetCollectionsState()
+	a.requestCollections(shared)
+}
+
 func (a *App) refreshCollections() {
+	a.requestCollections(a.collectionsRequest.Peek().Shared)
+}
+
+func (a *App) requestCollections(shared bool) {
 	if !a.ServiceAvailable() {
 		a.collectionsLoading.Set(false)
 		a.collectionsEmpty.Set(true)
@@ -95,7 +119,7 @@ func (a *App) refreshCollections() {
 	a.collectionsLoading.Set(true)
 	a.collectionsError.Set("")
 	a.sequence++
-	a.collectionsRequest.Set(a.sequence)
+	a.collectionsRequest.Set(collectionListRequest{Sequence: a.sequence, Shared: shared})
 }
 
 func (a *App) selectCollection(collection Collection) {
@@ -104,6 +128,7 @@ func (a *App) selectCollection(collection Collection) {
 		return
 	}
 	if a.selectedCollectionID.Peek() != id {
+		a.closeMaterialPreview()
 		a.selectedCollectionID.Set(id)
 		a.collectionDetailKeyword.Set("")
 		a.collectionDetail.Set(nil)
@@ -140,6 +165,10 @@ func (a *App) loadCollectionDetail(collectionID string) {
 }
 
 func (a *App) resetCollectionsState() {
+	a.collectionForm.reset()
+	a.collectionShare.reset()
+	a.collectionsRequest.Set(collectionListRequest{})
+	a.collectionDetailReq.Set(collectionDetailRequest{})
 	a.collectionsLoading.Set(false)
 	a.collectionsText.Set("")
 	a.collectionsEmpty.Set(true)
@@ -154,7 +183,7 @@ func (a *App) resetCollectionsState() {
 }
 
 func (a *App) applyCollectionsOutcome(result collectionsOutcome) {
-	if result.Sequence == 0 {
+	if result.Sequence == 0 || result.Sequence != a.collectionsRequest.Peek().Sequence {
 		return
 	}
 	a.collectionsLoading.Set(false)
@@ -170,6 +199,9 @@ func (a *App) applyCollectionsOutcome(result collectionsOutcome) {
 		return
 	}
 	if result.Items == nil || !collectionListContains(result.Items.Items, selectedID) {
+		if a.selectedPage.Peek() == PageCollections {
+			a.closeMaterialPreview()
+		}
 		a.selectedCollectionID.Set("")
 		a.collectionDetail.Set(nil)
 		a.collectionDetailLoading.Set(false)
@@ -210,10 +242,7 @@ func (a *App) fetchCollectionDetail(ctx context.Context, request collectionDetai
 	return collectionDetailOutcome{
 		Sequence:     request.Sequence,
 		CollectionID: request.CollectionID,
-		Detail: &collectionDetailSnapshot{
-			Collection: detail.Collection,
-			Items:      detail.Items,
-		},
+		Detail:       &detail,
 	}, nil
 }
 
@@ -221,11 +250,12 @@ func (a *App) applyCollectionDetailOutcome(result collectionDetailOutcome) {
 	if result.Sequence == 0 {
 		return
 	}
-	if strings.TrimSpace(result.CollectionID) != strings.TrimSpace(a.selectedCollectionID.Peek()) {
+	if result.Sequence != a.collectionDetailReq.Peek().Sequence || strings.TrimSpace(result.CollectionID) != strings.TrimSpace(a.selectedCollectionID.Peek()) {
 		return
 	}
 	a.collectionDetailLoading.Set(false)
 	if result.Error != "" {
+		a.collectionDetail.Set(nil)
 		a.collectionDetailError.Set(result.Error)
 		return
 	}
@@ -306,6 +336,20 @@ func (a *App) downloadCollectionItem(item CollectionItem) {
 		return
 	}
 	a.downloadSingleMaterial(item.ToMaterial())
+}
+
+func (a *App) dragActiveCollection() transfer.Data {
+	if a.collectionDetailLoading.Peek() || a.collectionDetailError.Peek() != "" {
+		return transfer.Data{}
+	}
+	items := a.activeCollectionItems()
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		if !item.Missing && item.ResourceID != "" {
+			ids = append(ids, item.ResourceID)
+		}
+	}
+	return a.dragFiles(ids, len(items)-len(ids))
 }
 
 func (a *App) downloadActiveCollectionArchive() {
@@ -499,12 +543,15 @@ func (a *App) collectionsListPane(containerSize ui.Reader[ui.Size]) {
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(0)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(4, 10, 18, 10), s.Gap(4)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Padding(4, 6, 4, 6), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("我创建的").Style(
-						s.FontSize(12),
-						s.FontWeight(s.Medium),
-						s.TextColor(s.Palette.TextMuted),
-						s.NoWrap(true),
-					)
+					for index, label := range []string{"我创建的", "分享给我"} {
+						shared := index == 1
+						ui.ButtonBase().Label(label).Style(s.Height(28), s.Padding(0, 8), s.Radius(7), s.Dynamic(a.interactiveCursorAttr), s.Dynamic(func() s.Attr {
+							if a.collectionsRequest.Get().Shared == shared {
+								return s.Background(shellCanvasActive)
+							}
+							return s.Background(s.Transparent)
+						})).Children(func() { ui.Text(label).Style(s.FontSize(12), s.NoWrap(true)) }).OnClick(func() { a.switchCollectionScope(shared) })
+					}
 					ui.Text(func() string {
 						items := a.filteredCollections()
 						if len(items) == 0 {
@@ -553,6 +600,9 @@ func (a *App) collectionsListPane(containerSize ui.Reader[ui.Size]) {
 					items := a.filteredCollections()
 					if len(items) == 0 {
 						emptyLabel := "没有个人合集"
+						if a.collectionsRequest.Get().Shared {
+							emptyLabel = "暂无分享给我的合集"
+						}
 						if !a.ServiceAvailable() {
 							emptyLabel = "合集服务未接入"
 						} else if strings.TrimSpace(a.collectionsKeyword.Get()) != "" {
@@ -625,7 +675,9 @@ func (a *App) collectionListRow(item Collection) {
 				)
 			})
 			metaParts := make([]string, 0, 2)
-			if desc := strings.TrimSpace(current.Description); desc != "" {
+			if a.collectionsRequest.Get().Shared && current.OwnerLabel != "" {
+				metaParts = append(metaParts, current.OwnerLabel)
+			} else if desc := strings.TrimSpace(current.Description); desc != "" {
 				metaParts = append(metaParts, desc)
 			} else {
 				metaParts = append(metaParts, fmt.Sprintf("%d 个素材", current.ItemCount))
@@ -765,7 +817,7 @@ func (a *App) collectionDetailHeader(summary Collection, detailSize ui.Reader[ui
 				)
 			})
 
-			ui.Row().Style(s.Shrink(0), s.Gap(6), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Wrap(true), s.MinWidth(0), s.Gap(6), s.Align(s.Center)).Children(func() {
 				ui.Row().Style(
 					s.Dynamic(func() s.Attr {
 						paneW := detailSize.Get().Width
@@ -844,6 +896,11 @@ func (a *App) collectionDetailHeader(summary Collection, detailSize ui.Reader[ui
 					a.collectionDetailLayout.Set("list")
 				})
 
+				if detail := a.collectionDetail.Get(); detail != nil && detail.CanShare && !a.collectionsRequest.Get().Shared {
+					ui.Button("分享").Label("管理合集分享").Disabled(func() bool {
+						return a.collectionsLoading.Get() || a.collectionDetailLoading.Get() || a.collectionShare.save.Get() != nil
+					}).OnClick(a.showCollectionShare)
+				}
 				ui.ButtonBase().Label("刷新合集视频").Tooltip("刷新合集视频").Style(
 					s.Width(30),
 					s.Height(30),
@@ -859,6 +916,11 @@ func (a *App) collectionDetailHeader(summary Collection, detailSize ui.Reader[ui
 					studioIcon("refresh").Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 				}).OnClick(a.refreshSelectedCollectionDetail)
 
+				ui.Box().Label("拖出整个合集").Tooltip("按住拖至剪辑软件，包含搜索范围外的可用素材").Style(
+					s.Height(30), s.Padding(0, 10), s.Radius(15), s.Align(s.Center), s.Justify(s.Center), s.Background(shellCanvasActive), s.Dynamic(a.interactiveCursorAttr),
+				).DragDataFrom(a.dragActiveCollection, transfer.DragOptions{Operations: transfer.Copy}).Children(func() {
+					ui.Text("拖出全部").Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.NoWrap(true))
+				})
 				ui.ButtonBase().Label("打包下载合集").Tooltip("下载合集内全部可用视频").Style(
 					s.Height(30),
 					s.Padding(0, 12),
@@ -959,19 +1021,26 @@ func (a *App) collectionDetailBody(summary Collection, detailSize ui.Reader[ui.S
 					return
 				}
 
-				a.mediaCardList(buildMediaCardItemsFromCollection(items, defaultCollectionPosterBudget), mediaCardListOptions{
+				a.mediaCardList(func() []mediaCardItem {
+					return buildMediaCardItemsFromCollection(items, 0)
+				}, mediaCardListOptions{
 					Layout:           a.collectionDetailLayout.Get(),
 					ShowRowActions:   true,
 					ShowStatusBadges: true,
 					ShowPlayOverlay:  true,
 					FixedAspectRatio: true,
 					FallbackReserved: collectionsListPaneWidth + 64,
-					PosterBudget:     defaultCollectionPosterBudget,
 					OnOpen: func(entry mediaCardItem) {
 						a.openMaterialPreview(entry.Material)
 					},
 					OnDownload: func(entry mediaCardItem) {
 						a.downloadSingleMaterial(entry.Material)
+					},
+					OnDrag: func(entry mediaCardItem) transfer.Data {
+						if entry.Missing || entry.Material.ID == "" {
+							return transfer.Data{}
+						}
+						return a.dragFiles([]string{entry.Material.ID}, 0)
 					},
 				})
 			})

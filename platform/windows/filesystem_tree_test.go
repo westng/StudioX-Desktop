@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/westng/StudioX-Desktop/platform/ports"
 )
@@ -143,5 +145,66 @@ func testReadAt(value string) func(context.Context, int64, []byte) (int, error) 
 			return 0, io.EOF
 		}
 		return copy(p, value[offset:]), nil
+	}
+}
+
+func TestOpenFileDrainWaitsForLastRead(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	tree, err := newReadOnlyTree([]ports.File{{Path: "clip.mp4", SizeBytes: 1, ReadAt: func(ctx context.Context, offset int64, p []byte) (int, error) {
+		close(started)
+		select {
+		case <-finish:
+			return copy(p, "x"), nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}}}, t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := tree.openFile("clip.mp4", os.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := tree.openFile("clip.mp4", os.O_RDONLY)
+	if err != nil || tree.activity.Count() != 2 {
+		t.Fatal("concurrent opens were not tracked", err)
+	}
+	_ = other.Close()
+	_ = other.Close()
+	if tree.activity.Count() != 1 {
+		t.Fatal("duplicate close released another handle")
+	}
+	readDone := make(chan error, 1)
+	go func() { _, readErr := first.ReadAt(make([]byte, 1), 0); readDone <- readErr }()
+	<-started
+	idle := tree.activity.BeginDrain()
+	if _, err := tree.openFile("clip.mp4", os.O_RDONLY); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("drain admitted a new file")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- first.Close() }()
+	until := time.Now().Add(time.Second)
+	for !first.closed.Load() && time.Now().Before(until) {
+		runtime.Gosched()
+	}
+	if !first.closed.Load() || tree.activity.Count() != 1 {
+		t.Fatal("handle released while read pending")
+	}
+	close(finish)
+	if err := <-readDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-idle:
+	case <-time.After(time.Second):
+		t.Fatal("drain missed final close")
+	}
+	if tree.activity.Count() != 0 {
+		t.Fatal("last handle was not released")
 	}
 }

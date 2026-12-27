@@ -25,6 +25,7 @@ type SessionCredentials struct {
 	mu           sync.RWMutex
 	accessToken  string
 	refreshToken string
+	subjectID    string
 }
 
 func NewSessionCredentials() *SessionCredentials { return &SessionCredentials{} }
@@ -72,6 +73,7 @@ func (s *SessionCredentials) Clear() error {
 		return nil
 	}
 	s.mu.Lock()
+	s.subjectID = ""
 	s.accessToken = ""
 	s.refreshToken = ""
 	s.mu.Unlock()
@@ -112,7 +114,26 @@ func (s *AuthService) Login(ctx context.Context, request LoginRequest) (Session,
 	return s.LoginWithCredentials(ctx, result.Credentials)
 }
 
+// SubjectID survives token rotation but is cleared on sign-out or final 401.
+func (s *SessionCredentials) SubjectID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.subjectID
+}
+
+func (s *AuthService) SubjectID() string { return s.credentials.SubjectID() }
+
+func (s *AuthService) setSubject(id string) {
+	s.credentials.mu.Lock()
+	defer s.credentials.mu.Unlock()
+	if s.credentials.accessToken != "" {
+		s.credentials.subjectID = id
+	}
+}
+
 func (s *AuthService) LoginWithCredentials(ctx context.Context, credentials Credentials) (Session, error) {
+	s.setSubject("")
+	s.client.previews.reset()
 	if err := s.persist(ctx, credentials); err != nil {
 		s.clear(context.Background())
 		return Session{}, &Error{Code: ErrorInvalidConfig, Message: "could not save session credentials"}
@@ -122,10 +143,13 @@ func (s *AuthService) LoginWithCredentials(ctx context.Context, credentials Cred
 		s.clear(context.Background())
 		return Session{}, err
 	}
+	s.setSubject(session.SubjectID)
 	return session, nil
 }
 
 func (s *AuthService) Restore(ctx context.Context) (Session, error) {
+	s.setSubject("")
+	s.client.previews.reset()
 	credentials, err := s.store.Load(ctx)
 	if err != nil {
 		return Session{}, &Error{Code: ErrorInvalidConfig, Message: "could not restore saved session"}
@@ -151,6 +175,7 @@ func (s *AuthService) Restore(ctx context.Context) (Session, error) {
 		}
 		return Session{}, err
 	}
+	s.setSubject(session.SubjectID)
 	return session, nil
 }
 
@@ -179,6 +204,8 @@ func (s *AuthService) persist(ctx context.Context, credentials Credentials) erro
 }
 
 func (s *AuthService) clear(ctx context.Context) error {
+	s.setSubject("")
+	s.client.previews.reset()
 	_ = s.credentials.Clear()
 	return s.store.Clear(ctx)
 }

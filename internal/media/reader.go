@@ -57,8 +57,14 @@ func (r *Reader) ReadAt(ctx context.Context, file domain.AuthorizedFile, offset 
 	if err != nil {
 		return 0, err
 	}
-	if err := lease.ValidateFor(file, r.now()); err != nil {
-		return 0, err
+	checkRead := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.authorizer.Authorize(file); err != nil {
+			return domain.ErrCatalogAuthorization
+		}
+		return lease.ValidateFor(file, r.now())
 	}
 	want := int64(len(dst))
 	if remain := file.SizeBytes - offset; want > remain {
@@ -68,9 +74,9 @@ func (r *Reader) ReadAt(ctx context.Context, file domain.AuthorizedFile, offset 
 	var metadata domain.MediaSourceMetadata
 	metadataLoaded := false
 	for written < want {
-		if err := r.authorizer.Authorize(file); err != nil {
-			clear(dst[:int(written)])
-			return 0, domain.ErrCatalogAuthorization
+		if err := checkRead(); err != nil {
+			clear(dst[:written])
+			return 0, err
 		}
 		absolute := offset + written
 		index := absolute / r.block
@@ -81,7 +87,8 @@ func (r *Reader) ReadAt(ctx context.Context, file domain.AuthorizedFile, offset 
 		}
 		key := cache.Key{SubjectID: lease.SubjectID, CatalogGeneration: file.CatalogGeneration, MaterialID: lease.MaterialID, VersionID: lease.VersionID, ContentDigest: lease.ContentDigest, BlockIndex: index}
 		block, ok := r.cache.Get(key)
-		if !ok {
+		// A short cache hit could otherwise stall the loop or slice past the block.
+		if !ok || int64(len(block)) != blockLength {
 			if !metadataLoaded {
 				metadata, err = r.source.Head(ctx, lease)
 				if err != nil {
@@ -92,24 +99,28 @@ func (r *Reader) ReadAt(ctx context.Context, file domain.AuthorizedFile, offset 
 					clear(dst[:int(written)])
 					return 0, err
 				}
+				if err := checkRead(); err != nil {
+					clear(dst[:written])
+					return 0, err
+				}
 				metadataLoaded = true
 			}
 			if blockLength > int64(int(^uint(0)>>1)) {
 				clear(dst[:int(written)])
-				return int(written), domain.ErrInvalidRange
+				return 0, domain.ErrInvalidRange
 			}
 			block, err = r.source.Range(ctx, lease, metadata, blockOffset, int(blockLength))
 			if err != nil {
 				clear(dst[:int(written)])
-				return int(written), err
+				return 0, err
 			}
 			if int64(len(block)) != blockLength {
 				clear(dst[:int(written)])
-				return int(written), domain.ErrSourceLengthMismatch
+				return 0, domain.ErrSourceLengthMismatch
 			}
-			if err := r.authorizer.Authorize(file); err != nil {
-				clear(dst[:int(written)])
-				return 0, domain.ErrCatalogAuthorization
+			if err := checkRead(); err != nil {
+				clear(dst[:written])
+				return 0, err
 			}
 			r.cache.Put(key, block)
 		}
@@ -118,9 +129,9 @@ func (r *Reader) ReadAt(ctx context.Context, file domain.AuthorizedFile, offset 
 		copy(dst[written:written+copyLength], block[inBlock:inBlock+copyLength])
 		written += copyLength
 	}
-	if err := r.authorizer.Authorize(file); err != nil {
-		clear(dst[:int(written)])
-		return 0, domain.ErrCatalogAuthorization
+	if err := checkRead(); err != nil {
+		clear(dst[:written])
+		return 0, err
 	}
 	return int(written), nil
 }

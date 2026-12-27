@@ -41,13 +41,19 @@ var settingsGroups = []settingsNavGroup{
 				section:  settingsGeneral,
 				label:    "常规",
 				icon:     "settings",
-				keywords: "常规 视图 网格 列表 分页 侧边栏 恢复默认 general layout grid list page sidebar default",
+				keywords: "常规 视图 网格 列表 加载数量 侧边栏 恢复默认 general layout grid list page sidebar default",
 			},
 			{
 				section:  settingsAppearance,
 				label:    "外观",
 				icon:     "appearance",
 				keywords: "外观 视觉风格 颜色模式 主题 预设 强调色 背景 前景 字体 字号 动态效果 半透明 侧边栏 对比度 指针光标 深色 浅色 跟随系统 appearance theme preset accent background foreground font contrast cursor",
+			},
+			{
+				section:  settingsPlayback,
+				label:    "播放设置",
+				icon:     "play",
+				keywords: "播放设置 视频 预览 悬停 自动播放 静音 声音 循环 playback video preview hover sound loop",
 			},
 			{
 				section:  settingsShortcuts,
@@ -113,6 +119,8 @@ func (a *App) settingsPage() {
 							a.generalSettings()
 						case settingsAppearance:
 							a.appearanceSettings()
+						case settingsPlayback:
+							a.playbackSettings()
 						case settingsShortcuts:
 							a.shortcutsSettings()
 						case settingsMount:
@@ -413,8 +421,8 @@ func (a *App) generalSettings() {
 		a.settingsControlRow("默认视图", "打开素材库时使用的默认展示布局", func() {
 			ui.Segmented(a.layoutSelection, "网格", "列表").Label("默认视图")
 		})
-		a.settingsControlRow("每页加载数量", "单次向 Cloud 请求的素材分页条数", func() {
-			ui.Segmented(a.pageSizeSelection, "20 项", "50 项", "100 项").Label("每页加载数量")
+		a.settingsControlRow("每次加载数量", "首次打开和触底时每次加载的素材数量", func() {
+			ui.Segmented(a.pageSizeSelection, "20 项", "50 项", "100 项").Label("每次加载数量")
 		})
 		a.settingsControlRow("展开工作区侧边栏", "返回主工作区时保持左侧导航栏展开", func() {
 			ui.Switch(a.sidebarExpanded, "").Label("展开工作区侧边栏")
@@ -429,12 +437,27 @@ func (a *App) generalSettings() {
 				}).OnClick(a.refreshAuthorizedCatalog)
 			})
 		})
-		a.settingsControlRow("恢复默认设置", "将主题、缩放、视图和分页偏好恢复为初始推荐值", func() {
+		a.settingsControlRow("恢复默认设置", "恢复主题、缩放、视图、加载数量和播放偏好", func() {
 			ui.Button("恢复默认").Style(s.Radius(8)).OnClick(a.resetPreferences)
 		})
 		ui.Text(a.preferencesStatus).Style(s.PaddingTop(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted)).Hidden(func() bool {
 			return a.preferencesStatus.Get() == ""
 		})
+	})
+}
+
+func (a *App) playbackSettings() {
+	a.settingsSectionContainer("播放设置", "适用于素材库和我的合集", func() {
+		a.settingsControlRow("悬停自动播放", "指针停在视频卡片上时播放，移开后停止", func() {
+			ui.Switch(a.hoverAutoplay, "").Label("悬停自动播放")
+		})
+		a.settingsControlRow("开启预览声音", "同时控制悬停预览和完整预览的声音", func() {
+			ui.Switch(a.previewSound, "").Label("开启预览声音")
+		})
+		a.settingsControlRow("循环悬停预览", "悬停视频播完后从头播放", func() {
+			ui.Switch(a.hoverLoop, "").Label("循环悬停预览")
+		})
+		ui.Text(a.preferencesStatus).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted)).Hidden(func() bool { return a.preferencesStatus.Get() == "" })
 	})
 }
 
@@ -1056,13 +1079,20 @@ func (a *App) mountSettings() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 				ui.Text(func() string {
 					mount := a.runtimeOverview.Get().Mount
+					if mount.PendingUnmount {
+						return "旧工作区待卸载"
+					}
 					if mount.Mounted {
 						return "只读虚拟卷已挂载 · " + mount.MountLabel
 					}
 					return "只读虚拟卷未挂载"
 				}).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 				ui.Text(func() string {
-					return a.runtimeOverview.Get().Mount.StatusDescription
+					mount := a.runtimeOverview.Get().Mount
+					if mount.PendingUnmount {
+						return "旧目录读取已停用，请关闭占用的素材后刷新授权目录。"
+					}
+					return mount.StatusDescription
 				}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Button("刷新授权目录").Style(s.Radius(8)).Disabled(func() bool {
@@ -1077,7 +1107,7 @@ func (a *App) mountSettings() {
 			}
 			return "尚未同步"
 		})
-		a.settingsInfoRow("目录版本 (Generation)", "每次完整同步生成递增目录版本，旧版本自动失效", func() string {
+		a.settingsInfoRow("目录版本 (Generation)", "目录版本切换后，旧版本读取权限自动失效", func() string {
 			generation := a.runtimeOverview.Get().Mount.CatalogGeneration
 			if generation == 0 {
 				return "未建立"
@@ -1091,10 +1121,17 @@ func (a *App) mountSettings() {
 
 		settingsSubheader("只读挂载")
 		a.settingsInfoRow("挂载状态", "剪辑软件通过只读挂载点访问已授权素材", func() string {
-			if a.runtimeOverview.Get().Mount.Mounted {
+			mount := a.runtimeOverview.Get().Mount
+			if mount.PendingUnmount {
+				return "待卸载"
+			}
+			if mount.Mounted {
 				return "已挂载"
 			}
 			return "未挂载"
+		})
+		a.settingsInfoRow("活动句柄", "最近一次检查时，工作区内仍打开的文件和目录", func() string {
+			return fmt.Sprintf("%d 个", a.runtimeOverview.Get().Mount.ActiveHandles)
 		})
 		a.settingsInfoRow("挂载标识", "仅展示脱敏标识，不暴露未脱敏本地绝对路径", func() string {
 			return displayValue(a.runtimeOverview.Get().Mount.MountLabel)

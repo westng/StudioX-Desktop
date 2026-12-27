@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"image"
 	"math"
 	"strings"
 	"testing"
@@ -213,7 +212,7 @@ func waitUntil(t *testing.T, tester *mygoui.Tester, timeout time.Duration, cond 
 	}
 }
 
-func TestLoginPageBackdropMotionAndSpotlight(t *testing.T) {
+func TestLoginPageBackdropAnimation(t *testing.T) {
 	app := NewApp(fakeService{})
 	app.signedIn.Set(false)
 	app.serviceStatus.Set("服务已接入")
@@ -227,48 +226,4 @@ func TestLoginPageBackdropMotionAndSpotlight(t *testing.T) {
 		t.Fatal("expected login backdrop marquee and ambient pulse animations to be active")
 	}
 
-	// Move cursor to upper-left region and let spotlight spring settle.
-	tester.MoveTo(mygoui.Point{X: 260, Y: 230})
-	tester.Advance(600 * time.Millisecond)
-	leftShot := tester.Image()
-
-	leftLuma := regionAverageLuma(leftShot, 210, 180, 100, 100)
-	farRightLuma := regionAverageLuma(leftShot, 970, 180, 100, 100)
-	if leftLuma <= farRightLuma+8 {
-		t.Fatalf("expected mouse spotlight to brighten area under cursor: cursorLuma=%.2f oppositeLuma=%.2f", leftLuma, farRightLuma)
-	}
-
-	// Advance marquee time and move cursor to lower-right region.
-	tester.MoveTo(mygoui.Point{X: 980, Y: 540})
-	tester.Advance(3 * time.Second)
-	rightShot := tester.Image()
-
-	rightLuma := regionAverageLuma(rightShot, 930, 490, 100, 100)
-	farLeftLuma := regionAverageLuma(rightShot, 210, 490, 100, 100)
-	if rightLuma <= farLeftLuma+8 {
-		t.Fatalf("expected mouse spotlight to follow cursor to lower-right: cursorLuma=%.2f oppositeLuma=%.2f", rightLuma, farLeftLuma)
-	}
-}
-
-func regionAverageLuma(img *image.RGBA, x0, y0, w, h int) float64 {
-	var sum float64
-	var count float64
-	bounds := img.Bounds()
-	for y := y0; y < y0+h && y < bounds.Max.Y; y++ {
-		if y < bounds.Min.Y {
-			continue
-		}
-		for x := x0; x < x0+w && x < bounds.Max.X; x++ {
-			if x < bounds.Min.X {
-				continue
-			}
-			c := img.RGBAAt(x, y)
-			sum += 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
-			count++
-		}
-	}
-	if count == 0 {
-		return 0
-	}
-	return sum / count
 }

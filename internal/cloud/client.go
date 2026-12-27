@@ -33,9 +33,11 @@ type Client struct {
 	store        CredentialsStore
 	networkMu    sync.Mutex
 	probeMu      sync.Mutex
+	cancelProbe  context.CancelFunc
 	networkCtx   string
 	networkToken string
 	networkUntil time.Time
+	previews     videoTicketCache
 }
 
 func NewClient(baseURL string, httpClient *http.Client, tokens TokenSource) (*Client, error) {
@@ -234,15 +236,23 @@ func (c *Client) detectOfficeNetwork(ctx context.Context) error {
 		c.networkMu.Unlock()
 		return nil
 	}
+	network := c.networkCtx
+	ctx, cancel := context.WithCancel(ctx)
+	c.cancelProbe = cancel
 	c.networkMu.Unlock()
+	defer func() {
+		cancel()
+		c.networkMu.Lock()
+		c.cancelProbe = nil
+		c.networkMu.Unlock()
+	}()
 
 	var round officeNetworkRound
 	if err := c.doJSON(ctx, http.MethodPost, "admin/video-collab/network/probe", map[string]bool{"reset": true}, true, &round); err != nil {
 		return err
 	}
 	if round.ProbeRequired != nil && !*round.ProbeRequired {
-		c.cacheOfficeNetworkProbe(token, now)
-		return nil
+		return c.cacheOfficeNetworkProbe(network, token, now)
 	}
 	if round.Challenge == "" || round.Candidates == nil {
 		return invalidResponse("office network probe response is incomplete", nil)
@@ -250,7 +260,9 @@ func (c *Client) detectOfficeNetwork(ctx context.Context) error {
 
 	proofs := make([]map[string]any, 0, 1)
 	for _, candidate := range round.Candidates {
-		proof, err := c.probeOfficeNode(ctx, candidate)
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		proof, err := c.probeOfficeNode(probeCtx, candidate)
+		cancel()
 		if err == nil {
 			proofs = append(proofs, proof)
 		}
@@ -276,8 +288,7 @@ func (c *Client) detectOfficeNetwork(ctx context.Context) error {
 	if !result.Accepted {
 		return &Error{Code: ErrorConflict, Message: "office network probe was not accepted", Retryable: true}
 	}
-	c.cacheOfficeNetworkProbe(token, now)
-	return nil
+	return c.cacheOfficeNetworkProbe(network, token, now)
 }
 
 func (c *Client) probeOfficeNode(ctx context.Context, candidate officeNetworkCandidate) (map[string]any, error) {
@@ -313,11 +324,15 @@ func (c *Client) probeOfficeNode(ctx context.Context, candidate officeNetworkCan
 	return receipt.Proof, nil
 }
 
-func (c *Client) cacheOfficeNetworkProbe(token string, now time.Time) {
+func (c *Client) cacheOfficeNetworkProbe(network, token string, now time.Time) error {
 	c.networkMu.Lock()
+	defer c.networkMu.Unlock()
+	if c.networkCtx != network {
+		return context.Canceled
+	}
 	c.networkToken = token
 	c.networkUntil = now.Add(60 * time.Second)
-	c.networkMu.Unlock()
+	return nil
 }
 
 // FetchMaterialPoster returns a bounded, in-memory image for an authorized
@@ -334,40 +349,7 @@ func (c *Client) FetchMaterialPoster(ctx context.Context, request TicketRequest,
 		return nil, invalidResponse("material poster URL is invalid", nil)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ticket.ReadURI.String(), nil)
-	if err != nil {
-		return nil, &Error{Code: ErrorInvalidResponse, Message: "material poster request is invalid"}
-	}
-	posterClient := *c.httpClient
-	posterClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	response, err := posterClient.Do(req)
-	if err != nil {
-		return nil, &Error{Code: ErrorTransport, Message: "material poster request failed", Cause: err}
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, &Error{Code: ErrorPreviewUnavailable, Status: response.StatusCode, Message: "material poster is unavailable"}
-	}
-	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]))
-	if !strings.HasPrefix(contentType, "image/") {
-		return nil, invalidResponse("material poster response is not an image", nil)
-	}
-	const maxPosterBytes = 5 << 20
-	if response.ContentLength > maxPosterBytes {
-		return nil, invalidResponse("material poster exceeds the size limit", nil)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxPosterBytes+1))
-	if err != nil {
-		clear(data)
-		return nil, &Error{Code: ErrorTransport, Message: "material poster could not be read", Cause: err}
-	}
-	if len(data) == 0 || len(data) > maxPosterBytes {
-		clear(data)
-		return nil, invalidResponse("material poster has an invalid size", nil)
-	}
-	return data, nil
+	return c.fetchImage(ctx, ticket.ReadURI, 5<<20)
 }
 
 func (c *Client) issueMediaTicket(ctx context.Context, request TicketRequest, purpose string) (MediaTicket, error) {
@@ -589,20 +571,29 @@ func (c *Client) accessToken() string {
 }
 
 func (c *Client) clearSession() {
+	c.ResetNetwork()
 	if sessionTokens, ok := c.tokens.(SessionTokenSource); ok {
 		_ = sessionTokens.Clear()
 	}
 	if c.store != nil {
 		_ = c.store.Clear(context.Background())
 	}
+}
+
+// ResetNetwork invalidates routes and short-lived playback sessions without
+// waiting for a probe (which may still be blocked on the old network).
+func (c *Client) ResetNetwork() {
 	var contextBytes [16]byte
-	if _, err := rand.Read(contextBytes[:]); err == nil {
-		c.networkMu.Lock()
-		c.networkCtx = hex.EncodeToString(contextBytes[:])
-		c.networkToken = ""
-		c.networkUntil = time.Time{}
-		c.networkMu.Unlock()
+	rand.Read(contextBytes[:])
+	c.networkMu.Lock()
+	if c.cancelProbe != nil {
+		c.cancelProbe()
 	}
+	c.networkCtx = hex.EncodeToString(contextBytes[:])
+	c.networkToken = ""
+	c.networkUntil = time.Time{}
+	c.networkMu.Unlock()
+	c.previews.reset()
 }
 
 func isUnauthorizedResponse(status int, code json.RawMessage) bool {
@@ -765,6 +756,7 @@ func parseMaterial(data json.RawMessage) (Material, error) {
 		VersionID     json.RawMessage `json:"current_version_id"`
 		Name          string          `json:"name"`
 		Status        string          `json:"status"`
+		PosterURL     string          `json:"poster_url"`
 		RelativePath  string          `json:"relative_path"`
 		SizeBytes     json.RawMessage `json:"size_byte"`
 		ContentDigest string          `json:"checksum"`
@@ -812,6 +804,7 @@ func parseMaterial(data json.RawMessage) (Material, error) {
 		ID:               id,
 		VersionID:        version,
 		Name:             raw.Name,
+		PosterURL:        raw.PosterURL,
 		Status:           raw.Status,
 		RelativePath:     raw.RelativePath,
 		SizeBytes:        sizeBytes,

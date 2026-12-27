@@ -3,7 +3,7 @@
 > 文档属性：计划
 > 状态：进行中，方案方向已获项目维护者确认
 > 创建日期：2026-12-11
-> 最后核验：2026-12-11
+> 最后核验：2026-12-23
 > 适用范围：StudioX 剪辑员工使用的 Windows 与 macOS 桌面客户端，以及从当前原生客户端迁移到 Go/MyGo 的技术路径
 > 权威边界：本文提出新的双平台客户端方案与阶段验收要求。当前业务行为以 StudioX Cloud、MediaHub 当前契约、StudioX for Windows 源码、测试及已确认架构为准。本文不代表接口已经核实、系统集成已经实现、实机验收已经通过或发布已经获准。
 
@@ -130,13 +130,19 @@ WinFsp Go 绑定来自独立开源项目，具体 API 和许可必须在 P0 检�
 #### macOS
 
 - P0 比较 FSKit 与 macFUSE，评价支持系统版本、用户安装体验、App Sandbox/系统扩展要求、签名公证、系统升级兼容、崩溃恢复、卸载和剪辑软件表现。
-- 若选 FSKit，须冻结 macOS 最低版本并完成独立文件系统扩展 target、签名、公证与宿主 Go 进程通信设计。Apple 文档显示 FSKit 当前支持 macOS 15.4 及以上。
-- 若需要覆盖低于 15.4 的系统，评估 macFUSE 对应实现与用户安装/批准流程。MacFUSE 选型不得只以本机开发者已经安装为部署可行证据。
+- 优先为 macOS 26 及以上验证原生 FSKit 网络工作区。独立文件系统扩展 target、签名、公证、启用和宿主 Go 进程通信仍待实现。
+- 若需覆盖 macOS 15，单独评估 macFUSE 的系统依赖、用户安装和设备审批流程。
 - macOS 凭据通过 Keychain 保存。缓存密钥与数据文件遵循当前用户边界和文件保护策略。
 - 挂载目录采用公司确认的稳定路径，保护路径身份、大小写规范化、Unicode、冲突处理和卸载生命周期。
 - 主应用可用 Go/MyGo。FSKit 扩展如需 Swift/Objective-C 系统接口，作为窄的 macOS 平台组件维护，并通过稳定协议调用共享读取核心。
 
-Apple FSKit availability、系统扩展和 macFUSE 的安装方式均需依据本轮具体 SDK、签名配置和企业设备策略重新核验。[Apple FSKit](https://developer.apple.com/documentation/FSKit) [Apple System Extensions](https://developer.apple.com/documentation/systemextensions) [macFUSE 安装指南](https://github.com/macfuse/macfuse/wiki/Getting-Started)
+#### P0 挂载验证记录
+
+本机 macOS 26.4.1 arm64，Xcode SDK 26.5。`FSKitDefines.h` 将基础 API 标为 15.4，`FSResource.h` 将 `FSGenericURLResource` 和 `FSPathURLResource` 标为 26.0。用 Clang 开启 `-Werror=unguarded-availability-new` 后，15.4 部署目标拒绝直接使用抽象 URL 资源，26.0 目标编译并在本机成功构造和回读该资源。此测试只覆盖资源 API。宿主应用的最低版本仍待决定。[Apple FSKit](https://developer.apple.com/documentation/FSKit) [FSGenericURLResource](https://developer.apple.com/documentation/fskit/fsgenericurlresource)
+
+原生 FSKit 原型拟使用 `FSUnaryFileSystem` 和只读卷，使用 `FSSupportedSchemes` 声明专用方案，仅传递短期卷标识。宿主校验扩展身份和卷会话，按目录 generation 映射文件句柄，所有偏移读取通过现有 Go Reader 核验授权及租约。扩展须拒绝写入与元数据修改，保留模式清零才释放引用。失去宿主连接后拒绝继续读取。后续需验证系统页缓存、内存映射、撤权和剪辑软件的长句柄行为。
+
+macFUSE 路线需要额外运行时，须按目标 OS 核实具体后端、设备策略、挂载选项及 I/O 性能。本机缺少 macFUSE 运行时，尚待独立环境验证安装、普通用户启用、卸载、故障恢复和剪辑软件随机定位。 [安装指南](https://github.com/macfuse/macfuse/wiki/Getting-Started)
 
 ### 3.5 安全、缓存与诊断
 
@@ -151,7 +157,7 @@ Apple FSKit availability、系统扩展和 macFUSE 的安装方式均需依据�
 
 Go/MyGo 客户端使用新的 `StudioX-Desktop` Git 仓库，代码直接位于仓库根目录。远端地址为 `https://github.com/westng/StudioX-Desktop.git`。本地 `main` 分支和 `origin` 已初始化，当前源码和文档已暂存，未提交、未推送。旧 Windows 与 macOS 独立目录保持原样，不属于新仓库跟踪内容。
 
-截至 2026-12-11，已建立 Go/MyGo beta.10 工程、共享 Cloud 登录/会话恢复与 refresh-token 轮换、完整素材目录同步、强文件身份与读取绑定、Cloud Ticket 租约适配、HEAD/Range 引擎、有界内存与 AES-GCM 磁盘缓存、Windows DPAPI、macOS Keychain、只读合集列表、诊断记录和 MyGo 业务页面。服务层测试覆盖撤权、挂载、登出、退出和失败重试。Windows WinFsp 只读适配已经接入登录后目录刷新、挂载、撤权和安全卸载链，并显式拒绝文件内容、元数据、安全属性、删除和卷标修改回调。macOS 文件系统挂载尚未实现，FSKit 或 macFUSE 路线仍待 P0 决策，相关文件系统端口保持不可用。自动化验证已覆盖 Go 主机构建、Windows amd64 与 386 交叉构建、macOS arm64/amd64 交叉构建、主机 race 测试和 vet。交叉测试二进制只完成编译，没有在目标系统执行。未完成 Windows/macOS 实机凭据与挂载、辅助功能、剪辑软件、安装、签名、公证或发行验收。
+截至 2026-12-23，已建立 Go/MyGo beta.10 工程、共享 Cloud 登录/会话恢复与 refresh-token 轮换、完整素材目录同步、强文件身份与读取绑定、Cloud Ticket 租约适配、HEAD/Range 引擎、有界内存与 AES-GCM 磁盘缓存、Windows DPAPI、macOS Keychain、合集创建与分享、上传成片及登记结果核对、诊断记录和 MyGo 业务页面。当前源码还包含视频预览及封面按可视区域加载实现。服务层测试覆盖撤权、挂载、登出、退出和失败重试。Windows WinFsp 只读适配已经接入登录后目录刷新、挂载、撤权和安全卸载链，并显式拒绝文件内容、元数据、安全属性、删除和卷标修改回调。客户端已接入单实例唤回、托盘或菜单栏常驻、活动句柄保护、延迟卸载、切网及唤醒后重新同步。macOS 已验证 FSKit URL 资源和原生样片播放，真实文件系统挂载尚未实现。自动化验证已覆盖 Go 主机构建、Windows amd64 与 386 交叉构建、macOS arm64/amd64 交叉构建、主机 race 测试和 vet。交叉测试二进制只完成编译，没有在目标系统执行。未完成 Windows/macOS 实机凭据与挂载、辅助功能、剪辑软件、安装、签名、公证或发行验收。
 
 源码进展与阶段验收分别记录。Go/MyGo 主框架、Cloud/媒体共享核心、Windows DPAPI、Windows WinFsp 只读行为、macOS Keychain 和 MyGo 功能原型已进入源码。当前默认值暂设为 2 GiB 加密磁盘缓存和 4 MiB Range 块，须在剪辑软件实测后调整，不作为性能预算结论。由于 macOS 挂载路线未选定，双平台剪辑读取链目前不完整。当前自动化测试没有证明目标系统运行、剪辑软件兼容、签名、公证、安装或发行就绪。
 
@@ -176,6 +182,8 @@ StudioX-Desktop/
 先以现有 Windows 客户端的授权和读取行为作为基线，按垂直切片逐步移植。现有 Windows 客户端在 Go 版本通过 Windows、macOS 和实际剪辑软件验收前继续作为行为参考与回退版本。两套客户端的并行期应限制在验证与迁移需要的时间窗口，不作为长期维护方案。
 
 每个完成切片都维护与 Windows 现状对应的行为表、契约测试及差异记录。不得仅以页面已实现、单元测试通过、目录已挂载或单个文件读取成功标记切片完成。
+
+截至 2026-12-23 的功能差距核对见 [旧版功能规划差距核对](../reviews/2026-12-23-desktop-legacy-function-gap-review.md)。核对表区分源码、自动化测试与实机验收。素材库及合集条目现已接入 MyGo 系统文件列表拖拽，服务层仅解析活动挂载中仍获当前 catalog 授权的路径；Go 测试、race 和 vet 已通过。macOS 只读挂载未实现，Windows WinFsp 与剪辑软件也缺目标系统证据，因此原生剪辑软件拖入仍未验收。视频预览与合集使用现有 Cloud 接口。已通过回归测试验证挂载不可用时可保留完整授权清单并加载预览，Cloud/MediaHub 真实节点和双平台解码仍未验收。
 
 ## 5. 验收体系
 
@@ -215,12 +223,12 @@ StudioX-Desktop/
 
 - [ ] **P0 业务与平台决策冻结**。开发内容：确认剪辑载荷为原片还是代理素材、支持的 Windows/macOS 最低版本、普通员工账号范围、剪辑软件和版本矩阵、媒体缓存边界、离线语义、安装/更新渠道，以及现有 Windows 工作区是否继续使用 `S:`。验收内容：形成由产品、Windows IT、macOS 管理者和客户端维护者确认的决策表；指出与 2026-06 SMB/代理素材计划及 Windows 当前 MediaHub Range 架构的每项差异；没有足够证据的能力标注为待核实。
 - [ ] **P0 MyGo 框架与许可锁定**。开发内容：锁定 MyGo Beta 版本和 Go 工具链，核对依赖树、许可证、安全更新策略、Windows/macOS CI 构建、GPU 绘制、无障碍、文件拖放、主题、菜单、窗口缩放、IME 和视频预览扩展性。验收内容：两端建立最小原生 UI 应用并通过构建、启动、键盘和辅助功能探针；生成可重放的框架能力矩阵和升级规则；未通过的 UI 能力不进入全量页面迁移。
-- [ ] **P0 macOS 挂载路线决策**。开发内容：在目标 Mac 设备验证 FSKit 与 macFUSE，记录最低 OS、签名、公证、扩展启用、非管理员用户安装、恢复/卸载流程、公司安全策略和剪辑软件可读性。验收内容：选定路线并给出真实 Mac 端测试报告；确定与 Go 核心通信的边界、协议、版本和失效语义；明确若 FSKit 需要 macOS 15.4 时是否调整支持下限。
+- [ ] **P0 macOS 挂载路线决策**。开发内容：在目标 Mac 设备验证 FSKit 与 macFUSE，记录最低 OS、签名、公证、扩展启用、非管理员用户安装、恢复/卸载流程、公司安全策略和剪辑软件可读性。验收内容：选定路线并给出真实 Mac 端测试报告；确定与 Go 核心通信的边界、协议、版本和失效语义；确认 macOS 26 以下设备的工作区支持策略。
 - [ ] **P0 Go WinFsp 适配预研**。开发内容：核对 go-winfsp 依赖版本、许可证、WinFsp 2.1.25156 兼容性、只读目录/文件操作、句柄生命周期、取消、异常恢复、常规用户运行与安装协调。验收内容：在隔离 Windows 测试环境通过只读卷枚举、打开、偏移读取、拒写、撤销句柄和卸载测试；记录与现行 C# WinFsp 实现的差异，不把 Go 包存在写成端到端兼容。
 - [ ] **P0 旧客户端资料归档与目录清理准备**。开发内容：盘点 `StudioX-for-Windows` 与 `StudioX-for-macOS` 中仍具迁移价值的源码契约、测试向量、设计、安装边界和验收证据，将需要长期引用的资料复制或改写到新 `StudioX-Desktop` 仓库或稳定文档；建立旧目录删除清单，不复制旧项目的平行工程结构。验收内容：新仓库不依赖旧目录即可完成源码、测试和文档检查；删除清单逐项标明已归档、无需保留或待确认，删除动作取得维护者明确确认。
 - [ ] **P0 行为契约与测试夹具**。开发内容：从 Windows 当前源码和测试提炼登录、完整 `list` 同步、强文件身份、分页失败、Ticket、Range、缓存、撤权、账号切换、拖放和退出行为，建立脱敏共享测试向量。验收内容：每项契约关联至少一个源定义、现有消费者或测试依据；Go 侧测试能使用同一组输入断言相同安全决策和稳定错误状态。
 - [ ] **P1 StudioX-Desktop 仓库与工程基线**。开发内容：在新的 `StudioX-Desktop` 仓库根目录建立 Go/MyGo 模块结构、平台目录、构建脚本、版本策略、依赖锁定、许可证清单、CI、安全扫描、代码格式和文档导航，使用远端 `https://github.com/westng/StudioX-Desktop.git`，并保持旧目录不作为新仓库的长期工程结构。验收内容：CI 可在受控 Windows 与 macOS runner 构建根目录中的 MyGo 原生 UI，跨编译 Go 核心并运行测试；安装包不包含 Mock 媒体、秘密或未授权配置；旧 `StudioX-for-Windows` 与 `StudioX-for-macOS` 目录不属于新仓库的运行时依赖。当前已有模块、基础 CI、文档导航和本地交叉构建，签名发行配置、安全扫描和受控 runner 的 UI 启动检查仍未完成。
-- [ ] **P1 MyGo 界面纵向原型**。开发内容：实现登录页、素材分页卡片、筛选、视频预览占位、账户状态、设置入口、诊断窗口和系统文件拖放，先使用明确标记的本地脱敏夹具。验收内容：Windows 与 macOS 获得相同业务页面和可访问语义；键盘、IME、缩放、深浅色、高对比度、VoiceOver/UI Automation 和目标剪辑软件接收文件路径均取得证据。
+- [ ] **P1 MyGo 界面纵向原型**。开发内容：登录页、素材分页卡片、筛选、视频预览、账户状态、设置入口、诊断窗口和基于授权挂载路径的系统文件拖放已进入 Desktop 源码，使用脱敏夹具覆盖主要业务状态。验收内容：Windows 与 macOS 获得相同业务页面和可访问语义；键盘、IME、缩放、深浅色、高对比度、VoiceOver/UI Automation 和目标剪辑软件接收文件路径仍需取得证据。
 - [ ] **P1 共用 Cloud 登录与素材目录**。开发内容：按现有接口实现登录/刷新/退出、当前用户、素材分页、标签和完整目录同步、generation 原子提交、会话取消与平台安全存储接口。验收内容：使用脱敏 API 合约测试验证分页失败不提交残缺目录、401 清理会话、Token 不进日志、路径冲突拒绝投影，并与 Windows 行为表一致。
 - [ ] **P1 共用媒体读取引擎**。开发内容：实现素材身份绑定、读取租约、短期 Ticket、HEAD/Range、并发续期协调、严格响应校验、有界重试、块缓存、容量控制和失权失效。验收内容：针对随机偏移、重复读取、块边界、并发、取消、错误响应、Ticket 更新、缓存篡改、账号切换和清单变更的自动化测试全部通过；无完整媒体预下载和未授权回退。
 - [ ] **P1 Windows 只读挂载集成**。开发内容：将 Go 读取引擎连接 WinFsp，保持 `S:`、安全路径映射、只读权限、当前账号绑定、活动句柄保护和关闭协调。验收内容：当前 Windows 支持矩阵中的普通用户可看到与 Cloud 授权目录一致的路径，剪辑软件能播放、跳转、重复读取并正确释放；全部写入类操作失败，异常和撤权行为取得证据。
@@ -246,7 +254,7 @@ StudioX-Desktop/
 ## 8. 待评审的产品决策
 
 1. 剪辑软件应打开原片还是低码率代理素材。现行 Windows 读取架构与历史 SMB 代理素材计划不同，需明确性能和画质目标。
-2. 最低 macOS 版本是否可以提高到 15.4，以使用 FSKit。若必须支持 15.0–15.3，需要评估 macFUSE 路线和安装体验。
+2. macOS 只读工作区能否以 26 为原生 FSKit 网络资源支持下限。若 macOS 15 也需挂载，需验证 macFUSE 的安装、审批与维护成本。
 3. 公司正式支持的 macOS 架构、Windows 版本和剪辑软件版本清单。
 4. 新 `StudioX-Desktop` 仓库的远端地址已经确定为 `https://github.com/westng/StudioX-Desktop.git`。仍需确认发布所有者和渠道，以及 Go 应用与 macOS FSKit 扩展的维护归属。
 5. MyGo Beta 是否可接受作为第一阶段 UI 基础，是否要等 1.0 stable 再进入正式迁移。

@@ -21,6 +21,15 @@ func NewTicketLeaseProvider(client *Client, authorizer domain.CatalogAuthorizer)
 	return &TicketLeaseProvider{client: client, authorizer: authorizer}, nil
 }
 
+// Authorize also runs after I/O. A final 401 or account switch may clear
+// the session while an already issued ticket is still valid at the node.
+func (p *TicketLeaseProvider) Authorize(file domain.AuthorizedFile) error {
+	if session, ok := p.client.tokens.(interface{ SubjectID() string }); ok && session.SubjectID() != file.SubjectID {
+		return domain.ErrCatalogAuthorization
+	}
+	return p.authorizer.Authorize(file)
+}
+
 func (p *TicketLeaseProvider) Acquire(ctx context.Context, file domain.AuthorizedFile) (domain.ReadLease, error) {
 	if p == nil || p.client == nil {
 		return domain.ReadLease{}, domain.ErrSourceUnavailable
@@ -28,7 +37,7 @@ func (p *TicketLeaseProvider) Acquire(ctx context.Context, file domain.Authorize
 	if err := file.Validate(); err != nil {
 		return domain.ReadLease{}, domain.ErrInvalidIdentity
 	}
-	if err := p.authorizer.Authorize(file); err != nil {
+	if err := p.Authorize(file); err != nil {
 		return domain.ReadLease{}, domain.ErrCatalogAuthorization
 	}
 	request := TicketRequest{
@@ -46,7 +55,7 @@ func (p *TicketLeaseProvider) Acquire(ctx context.Context, file domain.Authorize
 		ticket.ReadURI == nil {
 		return domain.ReadLease{}, domain.ErrLeaseMismatch
 	}
-	if err := p.authorizer.Authorize(file); err != nil {
+	if err := p.Authorize(file); err != nil {
 		return domain.ReadLease{}, domain.ErrCatalogAuthorization
 	}
 	lease := domain.ReadLease{
